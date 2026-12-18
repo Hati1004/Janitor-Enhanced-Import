@@ -718,7 +718,18 @@ function init(router) {
         // 사담 제거 (ST 패널 체크박스)
         stripToSheet(card, { blankPersonality: !!nativeCard });
         if (!card.create_date) card.create_date = new Date().toISOString();
-        if (!card.chat) card.chat = `${card.data.name || uuid} - ${humanizedDateTime()}`;
+        // ⚠️ 채팅 파일명(chat)을 카드에 미리 박아 넣지 않는다.
+        // 미리 정해진 이름이 ST가 만드는 채팅 파일과 충돌하면
+        // "Chat integrity check failed" 오류가 날 수 있다. ST가 알아서 정하게 둔다.
+        delete card.chat;
+        if (card.data) delete card.data.chat;
+        // CRLF → LF 통일 (그리팅/시트에 \r\n이 섞여 들어오는 것 방지)
+        for (const k of ['description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions']) {
+            if (typeof card.data[k] === 'string') card.data[k] = card.data[k].replace(/\r\n?/g, '\n');
+        }
+        if (Array.isArray(card.data.alternate_greetings)) {
+            card.data.alternate_greetings = card.data.alternate_greetings.map(g => typeof g === 'string' ? g.replace(/\r\n?/g, '\n') : g);
+        }
 
         // 로어북이 같이 왔으면 World Info 로 저장하고 캐릭터의 "주 로어북"으로 연결한다.
         let worldName = null;
