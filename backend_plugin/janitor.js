@@ -289,13 +289,6 @@ const BROWSER_HEADERS = {
     'Sec-Fetch-Site':     'same-site',
 };
 
-// ── ST의 humanizedDateTime 과 같은 형식: YYYY-MM-DD@HHhMMmSSsMSms ──
-function stHumanizedDateTime(ts = Date.now()) {
-    const d = new Date(ts);
-    const p = (n, l = 2) => String(n).padStart(l, '0');
-    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}@${p(d.getHours())}h${p(d.getMinutes())}m${p(d.getSeconds())}s${p(d.getMilliseconds(), 3)}ms`;
-}
-
 // ── HTML 태그 제거 (description/personality 등에 <p> 등이 섞여 옴) ──
 function stripHtml(s) {
     return String(s || '').replace(/<[^>]*>/g, '').trim();
@@ -725,22 +718,7 @@ function init(router) {
         // 사담 제거 (ST 패널 체크박스)
         stripToSheet(card, { blankPersonality: !!nativeCard });
         if (!card.create_date) card.create_date = new Date().toISOString();
-        // ⚠️ 채팅 파일명(chat)을 카드에 미리 박아 넣지 않는다.
-        // 미리 정해진 이름이 ST가 만드는 채팅 파일과 충돌하면
-        // "Chat integrity check failed" 오류가 날 수 있다. ST가 알아서 정하게 둔다.
-        // 대신 ST가 쓰는 형식(이름 - YYYY-MM-DD@HHhMMmSSsMSms)으로 '이번 가져오기 전용' 새 이름을 고정한다.
-        // ST는 카드에 chat 값이 없으면 카드를 읽을 때마다(목록 로드 / 캐릭터 선택 / 새로고침)
-        // 매번 다른 이름을 새로 만들어 내서, 같은 캐릭터인데 채팅 파일명이 계속 흔들린다.
-        // 이름을 한 번 박아 두면 어느 경로로 읽어도 같은 채팅 파일을 가리킨다.
-        delete card.data.chat;
-        card.chat = `${card.data.name || uuid} - ${stHumanizedDateTime()}`;
-        // CRLF → LF 통일 (그리팅/시트에 \r\n이 섞여 들어오는 것 방지)
-        for (const k of ['description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions']) {
-            if (typeof card.data[k] === 'string') card.data[k] = card.data[k].replace(/\r\n?/g, '\n');
-        }
-        if (Array.isArray(card.data.alternate_greetings)) {
-            card.data.alternate_greetings = card.data.alternate_greetings.map(g => typeof g === 'string' ? g.replace(/\r\n?/g, '\n') : g);
-        }
+        if (!card.chat) card.chat = `${card.data.name || uuid} - ${humanizedDateTime()}`;
 
         // 로어북이 같이 왔으면 World Info 로 저장하고 캐릭터의 "주 로어북"으로 연결한다.
         let worldName = null;
@@ -917,20 +895,6 @@ function init(router) {
             const safeName  = sanitizeFileName(charName);
             const finalPath = getUniquePath(charactersDir, safeName);
 
-            // 같은 파일명(예: Ares_1)으로 예전에 지운 캐릭터의 채팅 폴더가 남아 있는지 확인
-            const extraWarnings = [];
-            try {
-                const chatsRoot = req.user?.directories?.chats;
-                if (chatsRoot) {
-                    const chatDir = path.join(chatsRoot, path.basename(finalPath, '.png'));
-                    if (fs.existsSync(chatDir) && fs.readdirSync(chatDir).some(f => f.endsWith('.jsonl'))) {
-                        const msg = `예전 채팅 폴더가 남아 있습니다: chats/${path.basename(chatDir)} (이전에 삭제한 캐릭터의 채팅일 수 있음)`;
-                        console.warn('[Janitor] ⚠️ ' + msg);
-                        extraWarnings.push(msg);
-                    }
-                }
-            } catch (e) { /* 확인 실패는 무시 */ }
-
             fs.writeFileSync(finalPath, pngBuf);
             console.log(`[Janitor] ✅ 캐릭터 파일 저장 완료: ${finalPath}`);
 
@@ -940,7 +904,7 @@ function init(router) {
                 fileName: path.basename(finalPath),
                 worldName,
                 worldCount,
-                warnings: [...(warnings || []), ...extraWarnings]
+                warnings: warnings || []
             });
 
         } catch (err) {

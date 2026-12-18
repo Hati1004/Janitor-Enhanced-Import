@@ -1,39 +1,5 @@
 console.log("[JanitorAI-Enhanced-Importer] 🚀 로드 완료!");
 
-// ── 채팅 저장 요청 직렬화 (ST 최신 코드의 "Chat integrity check failed" 오탐 우회) ──
-// ST 서버는 채팅을 저장할 때 파일 상태(inode/ctime/크기)를 검사 전후로 비교해서, 같은 파일에
-// 저장 요청 두 개가 거의 동시에 오면 슬러그가 같아도 두 번째 요청을 거부한다.
-// 브라우저에서 /api/chats/save 요청을 한 번에 하나씩만 보내서 겹치지 않게 한다.
-// 끄고 싶으면 개발자 콘솔에서: localStorage.setItem('jai_disable_save_queue','1') 후 새로고침
-(function installChatSaveQueue() {
-    try {
-        if (window.__jaiChatSaveQueue) return;
-        if (localStorage.getItem('jai_disable_save_queue') === '1') return;
-        window.__jaiChatSaveQueue = true;
-
-        const originalFetch = window.fetch.bind(window);
-        const SAVE_URL = /\/api\/chats\/(group\/)?save(\?|$)/;
-        let tail = Promise.resolve();
-        let pending = 0;
-
-        window.fetch = function (input, init) {
-            let url = '';
-            try { url = typeof input === 'string' ? input : (input && input.url) || String(input); } catch (e) { /* 무시 */ }
-            if (!SAVE_URL.test(url)) return originalFetch(input, init);
-
-            const overlapped = pending > 0;
-            pending++;
-            if (overlapped) console.info('[JanitorAI-Enhanced-Importer] 채팅 저장 요청이 겹쳐서 순서대로 보냅니다.');
-
-            const run = tail.then(() => originalFetch(input, init));
-            tail = run.then(() => { }, () => { }).then(() => { pending--; });
-            return run;
-        };
-    } catch (e) {
-        console.warn('[JanitorAI-Enhanced-Importer] 저장 큐 설치 실패:', e);
-    }
-})();
-
 // ⚠️ 예전에는 이 확장 패널 안에서 URL을 직접 입력해 캐릭터를 가져오는 기능이
 // 있었지만, JanitorAI 쪽에서 해당 방식이 더 이상 동작하지 않습니다.
 // 이제 캐릭터/로어북 가져오기는 janitor-bridge_user.js (Tampermonkey 스크립트)를
