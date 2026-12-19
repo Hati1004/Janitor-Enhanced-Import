@@ -9,12 +9,14 @@ const info = { id: 'janitor', name: 'JanitorAI Proxy', description: 'JannyAI 우
 const SETTINGS_FILE = path.join(__dirname, 'janitor-settings.json');
 const DEFAULT_SETTINGS = {
     onlySheet: true,   // 사담 다 빼고 "그리팅 + 캐릭터 시트"만 가져오기
+    precreateChat: true, // 가져올 때 첫 채팅 파일을 미리 만들어 둔다 (ST 1.19 '채팅 무결성 오류' 회피)
 };
 function loadSettings() {
     let saved = {};
     try { saved = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); } catch (e) { /* 기본값 */ }
     return {
         onlySheet: typeof saved.onlySheet === 'boolean' ? saved.onlySheet : DEFAULT_SETTINGS.onlySheet,
+        precreateChat: typeof saved.precreateChat === 'boolean' ? saved.precreateChat : DEFAULT_SETTINGS.precreateChat,
         // 아래 셋은 패널에서 고르지 않고 항상 켜져 있다.
         cleanName: true,
         pronounMacros: true,
@@ -22,8 +24,10 @@ function loadSettings() {
     };
 }
 function saveSettings(patchObj) {
-    const next = { onlySheet: loadSettings().onlySheet };
+    const cur = loadSettings();
+    const next = { onlySheet: cur.onlySheet, precreateChat: cur.precreateChat };
     if (typeof patchObj?.onlySheet === 'boolean') next.onlySheet = patchObj.onlySheet;
+    if (typeof patchObj?.precreateChat === 'boolean') next.precreateChat = patchObj.precreateChat;
     fs.writeFileSync(SETTINGS_FILE, JSON.stringify(next, null, 2));
     return loadSettings();
 }
@@ -393,6 +397,58 @@ function replacePronounMacros(card) {
     if (total) console.log(`[Janitor] {{obj}}/{{sub}}→{{user}}, {{poss}}→{{user}}'s 치환 ${total}곳 (${where.join(', ')})`);
 }
 
+// ── 첫 채팅 파일 미리 만들기 ─────────────────────────────────────────
+// ST 1.19 는 캐릭터를 처음 열 때 채팅 파일이 없으면 클라이언트에서 "새 채팅"을 즉석에서 만들고
+// (무결성 slug 를 새로 발급해 저장) 그 사이에 저장이 겹치면 "Chat integrity check failed" 가 날 수 있다.
+// 가져올 때 첫 채팅 파일(인사말 1개 + 대체 인사말은 스와이프)을 우리가 먼저 만들어 두면
+// ST 는 "이미 있는 채팅"을 불러오기만 하므로 그 경쟁 구간이 사라진다.
+// 파일 형식은 ST 1.19 의 getFirstMessage()/saveChat() 이 만드는 것과 같게 맞췄다. (이미 있는 파일은 건드리지 않는다)
+function buildFirstChatLines(card) {
+    const d = card && card.data;
+    if (!d) return null;
+    const name = d.name || 'Character';
+    const firstMes = typeof d.first_mes === 'string' ? d.first_mes : '';
+    const alts = Array.isArray(d.alternate_greetings) ? d.alternate_greetings.filter(g => typeof g === 'string') : [];
+    const now = new Date().toISOString();
+
+    const message = { name, is_user: false, is_system: false, send_date: now, mes: firstMes, extra: {} };
+    if (alts.length > 0) {
+        const swipes = [message.mes, ...alts];
+        if (!message.mes) { swipes.shift(); message.mes = swipes[0]; }
+        message.swipe_id = 0;
+        message.swipes = swipes;
+        message.swipe_info = swipes.map(() => ({ send_date: now, gen_started: undefined, gen_finished: undefined, extra: {} }));
+    }
+    if (!message.mes) return null; // 인사말이 하나도 없으면 ST 가 빈 채팅으로 시작하므로 만들 게 없다
+
+    const header = {
+        chat_metadata: { integrity: require('crypto').randomUUID() },
+        user_name: 'unused',
+        character_name: 'unused',
+    };
+    return [header, message].map(o => JSON.stringify(o)).join('\n');
+}
+
+function precreateChatFile(req, card, avatarFileName) {
+    const chatsDir = req.user?.directories?.chats;
+    if (!chatsDir) throw new Error('chats 폴더 경로를 찾을 수 없음');
+    if (!card || !card.chat) throw new Error('카드에 chat 이름이 없음');
+    const body = buildFirstChatLines(card);
+    if (!body) return null;
+    const dir = path.join(chatsDir, String(avatarFileName).replace(/\.png$/i, ''));
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    // ST 서버는 chat 파일명을 sanitize-filename 으로 거른다(save/get 모두). 같은 결과가 되도록 같은 모듈을 쓰고,
+    // 모듈을 못 찾으면 금지 문자를 지우는 방식으로 근사한다.
+    let safeChat;
+    try { safeChat = require('sanitize-filename')(String(card.chat)); }
+    catch (e) { safeChat = String(card.chat).replace(/[\\/:*?"<>|\u0000-\u001f]/g, '').replace(/[. ]+$/, '').slice(0, 200); }
+    if (!safeChat) return null;
+    const file = path.join(dir, `${safeChat}.jsonl`);
+    if (fs.existsSync(file)) return null; // 이미 있으면 그대로 둔다
+    fs.writeFileSync(file, body, { encoding: 'utf8', flag: 'wx' });
+    return path.basename(file);
+}
+
 function init(router) {
     console.log("================================================");
     console.log("[Janitor 플러그인] 🟢 백엔드 서버 완벽 로드 완료!");
@@ -736,6 +792,7 @@ function init(router) {
             pngBuf,
             charName: card.data.name || uuid,
             worldName,
+            card,
             warnings
         };
     }
@@ -886,7 +943,7 @@ function init(router) {
                 }
                 : null;
 
-            const { pngBuf, charName, worldName, warnings } = await buildFinalPng(uuid, url, nativeApiData, { worldSaver });
+            const { pngBuf, charName, worldName, card: finalCard, warnings } = await buildFinalPng(uuid, url, nativeApiData, { worldSaver });
 
             if (!fs.existsSync(charactersDir)) {
                 fs.mkdirSync(charactersDir, { recursive: true });
@@ -898,12 +955,24 @@ function init(router) {
             fs.writeFileSync(finalPath, pngBuf);
             console.log(`[Janitor] ✅ 캐릭터 파일 저장 완료: ${finalPath}`);
 
+            // 첫 채팅 파일 미리 만들기 (실패해도 가져오기 자체는 성공으로 둔다)
+            let chatFile = null;
+            if (loadSettings().precreateChat) {
+                try {
+                    chatFile = precreateChatFile(req, finalCard, path.basename(finalPath));
+                    if (chatFile) console.log(`[Janitor] 💬 첫 채팅 파일 미리 생성: ${chatFile}`);
+                } catch (e) {
+                    console.log(`[Janitor] 첫 채팅 파일 미리 생성 건너뜀: ${e.message}`);
+                }
+            }
+
             res.json({
                 success:  true,
                 charName: charName,
                 fileName: path.basename(finalPath),
                 worldName,
                 worldCount,
+                chatFile,
                 warnings: warnings || []
             });
 
@@ -929,4 +998,4 @@ function init(router) {
     });
 }
 
-module.exports = { init, info };
+module.exports = { init, info, _test: { buildFirstChatLines, precreateChatFile, loadSettings, saveSettings } };

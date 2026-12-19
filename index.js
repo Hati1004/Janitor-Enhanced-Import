@@ -9,9 +9,17 @@ console.log("[JanitorAI-Enhanced-Importer] 🚀 로드 완료!");
 
 const JAI_SETTINGS_URL = '/api/plugins/janitor/settings';
 
+// 채팅 저장 가드(chat-guard.js): 빈 새 채팅의 'Chat integrity check failed' 자동 복구 + 저장 진단 로그.
+// 별도 파일이라 불러오지 못해도 이 확장의 나머지 기능에는 영향이 없다.
+let jaiGuard = null;
+import('./chat-guard.js')
+    .then((m) => { jaiGuard = m; m.installChatGuard(); })
+    .catch((e) => console.warn('[JanitorAI-Enhanced-Importer] chat-guard.js 로드 실패:', e));
+
 // 체크박스 목록: [설정 키, 화면에 보이는 글자]
 const JAI_OPTIONS = [
     ['onlySheet', '캐릭터 시트와 그리팅만 가져오기'],
+    ['precreateChat', '가져올 때 첫 채팅 파일 미리 만들기 (채팅 무결성 오류 방지)'],
 ];
 
 async function jaiHeaders() {
@@ -106,6 +114,14 @@ function initUI() {
                 ${optionsHtml}
                 <div id="jai_opt_status" style="font-size:0.8em; margin-top:6px;"></div>
             </div>
+            <div style="margin-top:12px; padding-top:10px; border-top:1px solid var(--SmartThemeBorderColor, rgba(255,255,255,0.1));">
+                <label class="checkbox_label" style="margin:6px 0;" title="서버가 채팅 저장을 'integrity' 로 거부했을 때, 디스크의 채팅이 인사말만 있는 새 채팅이면 팝업 없이 다시 저장합니다. 실제 대화가 있는 채팅은 ST의 원래 경고가 그대로 뜹니다.">
+                    <input type="checkbox" id="jai_guard_heal" />
+                    <span>채팅 무결성 오류 자동 복구 (빈 새 채팅일 때만)</span>
+                </label>
+                <div class="menu_button menu_button_icon" id="jai_guard_copy" style="margin-top:6px;">저장 진단 로그 복사</div>
+                <div id="jai_guard_status" style="font-size:0.8em; margin-top:6px;"></div>
+            </div>
         </div>
     </div>`);
 
@@ -113,6 +129,31 @@ function initUI() {
         document.getElementById('jai_opt_' + key)?.addEventListener('change', (ev) => jaiSaveSetting(key, ev.target.checked));
     }
     jaiLoadSettings();
+
+    // 채팅 저장 가드 설정 (브라우저에만 저장되는 값)
+    const guardStatus = (msg, bad) => {
+        const el = document.getElementById('jai_guard_status');
+        if (el) { el.textContent = msg; el.style.color = bad ? '#e57373' : ''; }
+    };
+    const heal = document.getElementById('jai_guard_heal');
+    if (heal) {
+        heal.checked = jaiGuard ? jaiGuard.isHealEnabled() : true;
+        heal.addEventListener('change', (ev) => {
+            if (!jaiGuard) return guardStatus('chat-guard.js 가 로드되지 않았습니다. 확장 파일을 모두 교체했는지 확인하세요.', true);
+            jaiGuard.setHealEnabled(ev.target.checked);
+            guardStatus('저장됨 ✓');
+        });
+    }
+    document.getElementById('jai_guard_copy')?.addEventListener('click', async () => {
+        if (!jaiGuard) return guardStatus('chat-guard.js 가 로드되지 않았습니다.', true);
+        const text = jaiGuard.formatLog();
+        try {
+            await navigator.clipboard.writeText(text);
+            guardStatus(`복사됨 ✓ (최근 ${jaiGuard.getLog().length}건)`);
+        } catch (e) {
+            window.prompt('복사해서 붙여넣어 주세요:', text);
+        }
+    });
 }
 
 export async function onEnable() { initUI(); }
