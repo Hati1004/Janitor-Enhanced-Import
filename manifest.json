@@ -7,7 +7,7 @@
     "js": "index.js",
     "css": "style.css",
     "author": "ST Community",
-    "version": "2.1.0",
+    "version": "2.5.0",
     "homePage": "https://github.com/Hati1004/Janitor-Enhanced-Import",
     "auto_update": false,
     "minimum_client_version": "1.10.0",

@@ -1,88 +1,66 @@
 console.log("[JanitorAI-Enhanced-Importer] 🚀 로드 완료!");
 
-// JanitorAI 쪽에서 URL 직접 입력 방식이 막혀서, 가져오기 자체는 janitor-bridge_user.js
-// (Tampermonkey) + 서버 플러그인(janitor.js)이 처리합니다.
-// 이 패널은 "무엇을 가져올지" 고르는 체크박스를 제공합니다. 설정은 서버 플러그인에 저장되고
-// 캐릭터를 가져올 때마다 적용됩니다.
+// ⚠️ 예전에는 이 확장 패널 안에서 URL을 직접 입력해 캐릭터를 가져오는 기능이
+// 있었지만, JanitorAI 쪽에서 해당 방식이 더 이상 동작하지 않습니다.
+// 이제 캐릭터/로어북 가져오기는 janitor-bridge_user.js (Tampermonkey 스크립트)를
+// 통해서만 지원합니다.
+// 이 패널에는 "가져올 때 무엇을 넣고 뺄지" 고르는 체크박스가 있습니다.
+// 체크 상태는 서버 플러그인(janitor)이 저장하고, 가져올 때마다 읽어서 적용합니다.
 
-const API = '/api/plugins/janitor/settings';
+const JAI_SETTINGS_URL = '/api/plugins/janitor/settings';
 
-// 체크박스 정의: [키, 라벨, 설명]
-const FIELD_ROWS = [
-    ['description',               '캐릭터 시트',        'ST 설명(Description)칸 — 캐릭터 본문'],
-    ['first_mes',                 '첫 인사말',          'First message'],
-    ['alternate_greetings',       '대체 인사말',        'Alternate greetings (스와이프)'],
-    ['scenario',                  '시나리오',           'Scenario'],
-    ['mes_example',               '예시 대화',          'Example messages'],
-    ['personality',               '성격 요약',          'Personality summary (재니터의 공개 소개글이 들어가는 칸)'],
-    ['creator_notes',             '제작자 메모',        "Creator's notes (원작자 표기 포함)"],
-    ['tags',                      '태그',               'Tags'],
-    ['system_prompt',             '시스템 프롬프트',    'System prompt'],
-    ['post_history_instructions', '후처리 지침',        'Post-history instructions'],
+// 체크박스 목록: [설정 키, 화면에 보이는 글자]
+const JAI_OPTIONS = [
+    ['onlySheet', '캐릭터 시트와 그리팅만 가져오기'],
 ];
-const SIMPLE_ON  = ['description', 'first_mes', 'alternate_greetings'];
 
-let current = null;
-let saveTimer = null;
-
-async function stHeaders() {
+async function jaiHeaders() {
     try {
-        const mod = await import('../../../../script.js');
-        if (typeof mod.getRequestHeaders === 'function') return mod.getRequestHeaders();
-    } catch (e) { /* 아래 폴백 */ }
-    const t = await (await fetch('/csrf-token')).json();
-    return { 'Content-Type': 'application/json', 'X-CSRF-Token': t.token };
-}
-
-async function loadSettings() {
-    const res = await fetch(API, { headers: await stHeaders() });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const j = await res.json();
-    return j.settings;
-}
-
-function setStatus(text, bad) {
-    const el = document.getElementById('jai_status');
-    if (!el) return;
-    el.textContent = text;
-    el.style.color = bad ? 'var(--warning, #e5a000)' : '';
-}
-
-function readUi() {
-    const fields = {};
-    for (const [k] of FIELD_ROWS) fields[k] = !!document.getElementById(`jai_f_${k}`)?.checked;
-    return {
-        fields,
-        replacePronouns: !!document.getElementById('jai_pronouns')?.checked,
-        linkLorebook:    !!document.getElementById('jai_linklore')?.checked,
-    };
-}
-
-function writeUi(s) {
-    for (const [k] of FIELD_ROWS) { const el = document.getElementById(`jai_f_${k}`); if (el) el.checked = !!s.fields[k]; }
-    const p = document.getElementById('jai_pronouns'); if (p) p.checked = !!s.replacePronouns;
-    const l = document.getElementById('jai_linklore'); if (l) l.checked = !!s.linkLorebook;
-}
-
-async function save() {
+        const h = window.SillyTavern?.getContext?.().getRequestHeaders?.();
+        if (h) return h;
+    } catch (e) { /* 아래 방법으로 */ }
     try {
-        const res = await fetch(API, { method: 'POST', headers: await stHeaders(), body: JSON.stringify({ settings: readUi() }) });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        current = (await res.json()).settings;
-        setStatus('✓ 저장됨');
+        const r = await fetch('/csrf-token');
+        const j = await r.json();
+        return { 'Content-Type': 'application/json', 'X-CSRF-Token': j.token };
     } catch (e) {
-        setStatus(`저장 실패: ${e.message} (서버 플러그인 janitor.js 를 새 버전으로 교체했는지 확인)`, true);
+        return { 'Content-Type': 'application/json' };
     }
 }
-function saveSoon() { clearTimeout(saveTimer); saveTimer = setTimeout(save, 250); }
 
-async function refresh() {
+function jaiStatus(msg, isError) {
+    const el = document.getElementById('jai_opt_status');
+    if (!el) return;
+    el.textContent = msg;
+    el.style.color = isError ? '#e57373' : '';
+}
+
+async function jaiLoadSettings() {
     try {
-        current = await loadSettings();
-        writeUi(current);
-        setStatus('✓ 서버 플러그인 연결됨');
+        const res = await fetch(JAI_SETTINGS_URL, { headers: await jaiHeaders() });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const { settings } = await res.json();
+        for (const [key] of JAI_OPTIONS) {
+            const box = document.getElementById('jai_opt_' + key);
+            if (box) { box.checked = !!settings[key]; box.disabled = false; }
+        }
+        jaiStatus('');
     } catch (e) {
-        setStatus(`서버 플러그인에 연결하지 못했습니다 (${e.message}). plugins/janitor.js 를 새 버전으로 교체하고 ST를 재시작하세요.`, true);
+        jaiStatus('서버 플러그인(janitor)에 연결하지 못했습니다. 플러그인을 최신으로 설치하고 ST를 재시작했는지 확인하세요. (' + e.message + ')', true);
+    }
+}
+
+async function jaiSaveSetting(key, value) {
+    try {
+        const res = await fetch(JAI_SETTINGS_URL, {
+            method: 'POST',
+            headers: await jaiHeaders(),
+            body: JSON.stringify({ [key]: value }),
+        });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        jaiStatus('저장됨 ✓');
+    } catch (e) {
+        jaiStatus('저장 실패: ' + e.message, true);
     }
 }
 
@@ -95,60 +73,46 @@ window.toggleJaiDrawer = function() {
     c.style.display = h ? 'block' : 'none';
     i.className = h ? 'inline-drawer-icon fa-solid fa-circle-chevron-up up'
                     : 'inline-drawer-icon fa-solid fa-circle-chevron-down down';
-    if (h) refresh();
 };
-
-function rowHtml(id, label, desc) {
-    return `<label class="checkbox_label jai_row" for="${id}" title="${desc}">
-        <input type="checkbox" id="${id}" />
-        <span>${label}</span><small class="jai_desc">${desc}</small>
-    </label>`;
-}
 
 function initUI() {
     if (document.getElementById('jai_panel_container')) return;
     const container = document.getElementById('extensions_settings');
     if (!container) { setTimeout(initUI, 500); return; }
 
+    const optionsHtml = JAI_OPTIONS.map(([key, label]) => `
+        <label class="checkbox_label" style="margin:6px 0;">
+            <input type="checkbox" id="jai_opt_${key}" disabled />
+            <span>${label}</span>
+        </label>`).join('');
+
     container.insertAdjacentHTML('afterbegin', `
     <div class="inline-drawer" id="jai_panel_container">
         <div class="inline-drawer-toggle inline-drawer-header" onclick="window.toggleJaiDrawer();" style="cursor:pointer;">
-            <b>🎭 JanitorAI → ST 가져오기 설정</b>
+            <b>🎭 JanitorAI → ST 자동 추출기</b>
             <div id="jai_toggle_icon" class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content" id="jai_content_wrap" style="display:none; padding:10px;">
-            <div class="jai_notice" style="margin-bottom:10px;">
-                체크한 항목만 ST 캐릭터 카드에 들어갑니다. 가져오기 버튼은 janitorai.com 의
-                <b>"📤 ST로 보내기"</b>(Tampermonkey 브릿지 스크립트)를 사용하세요.
+            <p style="font-size:0.85em; opacity:0.85; margin:0 0 10px;">
+                이 확장은 <b>Tampermonkey 브릿지 스크립트</b>와 함께 사용해야 합니다.
+            </p>
+            <div class="jai_notice">
+                1. <a href="https://www.tampermonkey.net/" target="_blank" rel="noopener">Tampermonkey</a> 브라우저 확장을 설치하세요.<br>
+                2. 이 저장소의 <code>janitor-bridge_user.js</code> 스크립트를 Tampermonkey에 등록하세요.<br>
+                3. <a href="https://janitorai.com/" target="_blank" rel="noopener">janitorai.com</a>의 캐릭터 페이지 / Scripts(로어북) 페이지에서
+                뜨는 <b>"📤 ST로 보내기"</b> 버튼을 사용하세요.
             </div>
-
-            <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:8px;">
-                <div class="menu_button menu_button_icon" id="jai_preset_simple">시트 + 그리팅만</div>
-                <div class="menu_button menu_button_icon" id="jai_preset_all">전부 가져오기</div>
+            <div style="margin-top:12px;">
+                ${optionsHtml}
+                <div id="jai_opt_status" style="font-size:0.8em; margin-top:6px;"></div>
             </div>
-
-            <div class="jai_group">
-                ${FIELD_ROWS.map(([k, label, desc]) => rowHtml(`jai_f_${k}`, label, desc)).join('')}
-            </div>
-
-            <hr style="opacity:.2; margin:10px 0;">
-            ${rowHtml('jai_pronouns', '대명사 매크로 치환', '{{sub}} {{obj}} → {{user}}, {{poss}} → {{user}}\'s (캐릭터·로어북 전부)')}
-            ${rowHtml('jai_linklore', '연결된 로어북 같이 가져오기', '캐릭터에 붙은 스크립트를 읽어 하나의 월드로 합치고 주 로어북으로 연결')}
-
-            <div id="jai_status" style="font-size:0.8em; margin-top:8px; opacity:.9;"></div>
         </div>
     </div>`);
 
-    const wrap = document.getElementById('jai_content_wrap');
-    wrap.addEventListener('change', (e) => { if (e.target && e.target.matches('input[type=checkbox]')) saveSoon(); });
-    document.getElementById('jai_preset_simple').addEventListener('click', () => {
-        for (const [k] of FIELD_ROWS) document.getElementById(`jai_f_${k}`).checked = SIMPLE_ON.includes(k);
-        saveSoon();
-    });
-    document.getElementById('jai_preset_all').addEventListener('click', () => {
-        for (const [k] of FIELD_ROWS) document.getElementById(`jai_f_${k}`).checked = true;
-        saveSoon();
-    });
+    for (const [key] of JAI_OPTIONS) {
+        document.getElementById('jai_opt_' + key)?.addEventListener('change', (ev) => jaiSaveSetting(key, ev.target.checked));
+    }
+    jaiLoadSettings();
 }
 
 export async function onEnable() { initUI(); }
