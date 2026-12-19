@@ -18,3 +18,7 @@
     padding: 1px 5px;
     border-radius: 4px;
 }
+
+.jai_group { display: flex; flex-direction: column; gap: 2px; }
+.jai_row { display: flex; align-items: center; gap: 8px; padding: 3px 2px; }
+.jai_row .jai_desc { opacity: 0.6; font-size: 0.78em; margin-left: auto; text-align: right; }
