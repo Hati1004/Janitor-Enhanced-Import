@@ -19,8 +19,6 @@ import('./chat-guard.js')
 // 체크박스 목록: [설정 키, 화면에 보이는 글자]
 const JAI_OPTIONS = [
     ['onlySheet', '캐릭터 시트와 그리팅만 가져오기'],
-    ['precreateChat', '가져올 때 첫 채팅 파일 미리 만들기 (선택 · 오류 예방용)'],
-    ['verboseLog', '서버 로그 자세히 보기 (문제 확인용 · 평소엔 꺼 두세요)'],
 ];
 
 async function jaiHeaders() {
@@ -90,7 +88,7 @@ function initUI() {
     if (!container) { setTimeout(initUI, 500); return; }
 
     const optionsHtml = JAI_OPTIONS.map(([key, label]) => `
-        <label class="checkbox_label" style="margin:6px 0;">
+        <label class="checkbox_label" style="margin:6px 0; font-size:0.88em;">
             <input type="checkbox" id="jai_opt_${key}" disabled />
             <span>${label}</span>
         </label>`).join('');
@@ -113,14 +111,14 @@ function initUI() {
             </div>
             <div style="margin-top:12px;">
                 ${optionsHtml}
+                <label class="checkbox_label" style="margin:6px 0; font-size:0.88em;" title="'Chat integrity check failed' 덮어쓰기 창이 뜨는 문제를 자동으로 처리합니다. (1) 디스크와 내 값이 같은데 서버가 거부한 경우: 같은 저장을 다시 시도합니다 (대화가 쌓인 채팅도 안전). (2) 값이 달라서 거부됐고 디스크가 인사말뿐인 새 채팅인 경우: 디스크 값에 맞춰 저장합니다. (3) 값이 다르고 실제 대화가 있는 채팅: 건드리지 않고 ST의 원래 경고를 그대로 보여줍니다. 오류가 없으면 아무 일도 하지 않습니다.">
+                    <input type="checkbox" id="jai_guard_heal" />
+                    <span>채팅 저장 오류 자동 처리 (선택 · 오류 예방용 · 오류가 날 때만 동작 · 대화는 지우지 않음)</span>
+                </label>
+                <div style="font-size:0.74em; opacity:0.75; margin:0 0 6px 24px;">'Chat integrity check failed' 덮어쓰기 창이 뜨는 환경(주로 Windows)에서 켜 두세요. 오류가 없다면 켜 둬도 무해합니다.</div>
                 <div id="jai_opt_status" style="font-size:0.8em; margin-top:6px;"></div>
             </div>
             <div style="margin-top:12px; padding-top:10px; border-top:1px solid var(--SmartThemeBorderColor, rgba(255,255,255,0.1));">
-                <label class="checkbox_label" style="margin:6px 0;" title="'Chat integrity check failed' 덮어쓰기 창이 뜨는 문제를 자동으로 처리합니다. (1) 디스크와 내 값이 같은데 서버가 거부한 경우: 같은 저장을 다시 시도합니다 (대화가 쌓인 채팅도 안전). (2) 값이 달라서 거부됐고 디스크가 인사말뿐인 새 채팅인 경우: 디스크 값에 맞춰 저장합니다. (3) 값이 다르고 실제 대화가 있는 채팅: 건드리지 않고 ST의 원래 경고를 그대로 보여줍니다. 오류가 없으면 아무 일도 하지 않습니다.">
-                    <input type="checkbox" id="jai_guard_heal" />
-                    <span>채팅 저장 오류 자동 처리 (오류가 날 때만 동작 · 대화는 지우지 않음)</span>
-                </label>
-                <div style="font-size:0.78em; opacity:0.75; margin:2px 0 6px 24px;">'Chat integrity check failed' 덮어쓰기 창이 뜨는 환경(주로 Windows)에서 켜 두세요. 오류가 없다면 켜 둬도 무해합니다.</div>
                 <div class="menu_button menu_button_icon" id="jai_guard_copy" style="margin-top:6px;">저장 진단 로그 복사</div>
                 <div id="jai_guard_status" style="font-size:0.8em; margin-top:6px;"></div>
             </div>

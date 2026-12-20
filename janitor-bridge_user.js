@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JanitorAI → SillyTavern Bridge
 // @namespace    jai-st-bridge
-// @version      2.2.0
+// @version      2.3.0
 // @description  janitorai.com 캐릭터/로어북 페이지에서 데이터를 same-origin으로 가져와 로컬 SillyTavern 플러그인으로 바로 전송합니다. (토큰 자동 감지)
 // @match        https://janitorai.com/*
 // @match        https://jani.com/*
@@ -441,20 +441,29 @@
     }
 
     // JS 형식 엔트리 → ST World Info 형태(JSON 로어북과 같은 모양)로 변환
-    const JS_KEY_FIELDS  = ['keywords', 'keys', 'key', 'triggers', 'trigger'];
-    const JS_BODY_FIELDS = ['content', 'scenario', 'personality', 'description', 'text', 'lore', 'info'];
+    const JS_KEY_FIELDS  = ['keywords', 'keys', 'key', 'triggers', 'trigger', 'keyword', 'triggerWords', 'trigger_words', 'triggerwords', 'aliases', 'alias'];
+    const JS_BODY_FIELDS = ['content', 'scenario', 'personality', 'description', 'text', 'lore', 'info', 'prompt', 'details', 'detail', 'body', 'summary', 'entry'];
 
-    function normalizeJsLoreEntries(arr) {
+    // 마지막으로 읽은 JS 로어북의 통계 (건너뛴 엔트리를 조용히 버리지 않고 알려 주기 위함)
+    let lastParseStats = null;
+
+    // stats: { total, skipped, noKey } 를 채워 준다. (skipped = 본문이 없어서 건너뜀, noKey = 키 필드가 없어 상시 적용으로 넣음)
+    function normalizeJsLoreEntries(arr, stats) {
         if (!Array.isArray(arr) || !arr.length) return null;
         if (!arr.every(e => e && typeof e === 'object' && !Array.isArray(e))) return null;
+        const hasKeyField = (e) => JS_KEY_FIELDS.some(f => e[f] != null);
+        // 키 필드가 하나도 없는 배열은 로어북이 아니라고 본다. (설정값 목록 등을 엔트리로 오인하지 않기 위해)
+        if (!arr.some(hasKeyField)) return null;
         const out = [];
         for (const e of arr) {
+            if (stats) stats.total++;
             let keys = null;
             for (const f of JS_KEY_FIELDS) { if (e[f] != null) { keys = e[f]; break; } }
             if (typeof keys === 'string') keys = keys.split(',');
-            if (!Array.isArray(keys)) continue;
+            // 예전에는 키 필드가 없는 엔트리를 아무 말 없이 버렸다. 로어북 배열 안의 엔트리라면 상시 적용(키 없음)으로 살린다.
+            if (!Array.isArray(keys)) { keys = []; if (stats) stats.noKey++; }
             const body = JS_BODY_FIELDS.map(f => e[f]).filter(v => typeof v === 'string' && v.trim()).join('\n\n');
-            if (!body) continue;
+            if (!body) { if (stats) stats.skipped++; continue; }
             keys = keys.map(k => String(k).trim()).filter(Boolean);
 
             const prioRaw = [e.priority, e.order, e.insertion_order].find(v => typeof v === 'number');
@@ -493,20 +502,30 @@
         const first = text.search(/\S/);
         if (first !== -1 && text[first] === '[') starts.push(first);
 
+        // 스크립트 안에 엔트리 배열이 여러 개면(NPC 목록, 장소 목록 …) 예전에는 가장 긴 하나만 쓰고 나머지를 버렸다.
+        // 이제 로어북처럼 읽히는 배열을 모두 소스 순서대로 합친다.
+        const stats = { arrays: 0, total: 0, skipped: 0, noKey: 0 };
         const found = [];
-        for (const s of starts) {
+        const seenStart = new Set();
+        for (const st of starts) {
+            if (seenStart.has(st)) continue;
+            seenStart.add(st);
             try {
-                const { value } = parseJsLiteral(text, s);
-                const entries = normalizeJsLoreEntries(value);
-                if (entries) found.push(entries);
+                const { value } = parseJsLiteral(text, st);
+                const entries = normalizeJsLoreEntries(value, stats);
+                if (entries) { found.push({ at: st, entries }); stats.arrays++; }
             } catch (e) {
                 lastParseError = e.message;
             }
         }
         if (!found.length) return null;
-        found.sort((a, b) => b.length - a.length);
-        console.log(`[JAI-Bridge] JS 형식 로어북 감지: ${found[0].length}개 엔트리`);
-        return found[0];
+        found.sort((a, b) => a.at - b.at);
+        const merged = [];
+        for (const f of found) for (const e of f.entries) merged.push(e);
+        merged.forEach((e, i) => { e.uid = i; });
+        lastParseStats = { arrays: stats.arrays, total: stats.total, kept: merged.length, skipped: stats.skipped, noKey: stats.noKey };
+        console.log(`[JAI-Bridge] JS 형식 로어북 감지: ${merged.length}개 엔트리 (배열 ${stats.arrays}개 합침, 본문 없어 건너뜀 ${stats.skipped}, 키 없음 ${stats.noKey})`);
+        return merged;
     }
 
 
@@ -662,7 +681,8 @@
         return null;
     }
 
-    function extractEntriesFromEditor() {
+    function extractEntriesFromEditor(opts) {
+        const visibleFallback = !opts || opts.visibleFallback !== false;
         // Monaco
         try {
             const monaco = PAGE.monaco;
@@ -703,7 +723,8 @@
         } catch (e) { console.log('[JAI-Bridge][진단] CodeMirror 5 API 추출 실패:', e.message); }
 
         // 지금 화면에 렌더링된 .cm-line (줄번호 제외)
-        try {
+        // ⚠️ 가상 스크롤 에디터에서는 화면에 보이는 줄만 읽혀서 일부 엔트리만 파싱될 수 있다. (visibleFallback:false 로 끌 수 있음)
+        if (visibleFallback) try {
             const text = collectCmContentText();
             if (text && LORE_HINT_RE.test(text)) {
                 console.log(`[JAI-Bridge][진단] .cm-line 기반 텍스트 추출 (길이 ${text.length})`);
@@ -1176,11 +1197,11 @@
 
     // Clone script 를 눌러 주고 복제본의 엔트리를 읽어 온다.
     async function cloneAndCapture(btn, title) {
-        capturedEntries = null; capturedBookName = null; lastClone = null;
+        capturedEntries = null; capturedBookName = null; lastClone = null; lastParseStats = null;
         watchingClone = true;
         const startPath = location.pathname;
         const t0 = Date.now();
-        let probed = false, editorTried = false;
+        let probed = false, editorTried = false, partial = false;
         try {
             btn.click();
             while (Date.now() - t0 < 25000) {
@@ -1195,18 +1216,23 @@
                     editorTried = true;
                     toast(`🔍 "${title}" 복제본에서 내용을 읽는 중...`, false, 30000);
                     await sleep(1200);
-                    let e = capturedEntries || extractEntriesFromEditor() || extractEntriesFromDom();
+                    // 전체 문서를 확실히 읽는 방법부터: 에디터 내부 API → (코드 보기로 전환) → 스크롤 캡처.
+                    // 화면에 보이는 줄만 읽는 방법(일부만 읽힐 수 있음)은 마지막 수단으로 미룬다.
+                    let e = capturedEntries || extractEntriesFromEditor({ visibleFallback: false });
                     if (!e && clickCodeViewToggle()) {
                         await sleep(1200);
-                        e = extractEntriesFromEditor() || await extractEntriesFromEditorWithScroll();
+                        e = extractEntriesFromEditor({ visibleFallback: false }) || await extractEntriesFromEditorWithScroll();
                     }
+                    if (!e) e = await extractEntriesFromEditorWithScroll();
+                    if (!e) { e = extractEntriesFromEditor() || extractEntriesFromDom(); if (e) partial = true; }
                     if (e) { capturedEntries = e; break; }
                 }
             }
         } finally { watchingClone = false; }
         const entries = capturedEntries;
+        const stats = lastParseStats ? { ...lastParseStats } : null;
         capturedEntries = null; capturedBookName = null;
-        return { entries, startPath };
+        return { entries, startPath, partial, stats };
     }
 
     async function goBackTo(p) {
@@ -1288,7 +1314,10 @@
             const bookName = await askBookName(name);
             if (bookName === null) return toast('취소했어요. (복제본은 재니터 My scripts에 남아 있어요)', false, 6000);
             const json = await stPost('/api/plugins/janitor/save-worldbook', { bookName, entries: r.entries });
-            toast(`✅ 로어북 "${json.fileName}" ST에 저장 완료! (엔트리 ${json.count}개)`, false, 6000);
+            const sk = (r.stats && r.stats.skipped) || 0;
+            toast(`✅ 로어북 "${json.fileName}" ST에 저장 완료! (엔트리 ${json.count}개)`
+                + (sk ? `\n⚠️ 본문이 없어 건너뛴 엔트리 ${sk}개` : '')
+                + (r.partial ? '\n⚠️ 화면에 보이는 부분만 읽혔을 수 있어요' : ''), false, 6000);
         } catch (e) {
             toast(`❌ ${e.message}`, true);
         } finally { flowBusy = false; }
@@ -1359,7 +1388,7 @@
                 await sleep(1500);
             }
 
-            const entries = [], done = [], failed = [];
+            const entries = [], done = [], failed = [], sources = [];
             for (let i = 0; i < chosen.length; i++) {
                 const title = chosen[i];
                 toast(`📋 로어북 ${i + 1}/${chosen.length} "${title}" 복제하는 중...`, false, 40000);
@@ -1369,16 +1398,19 @@
                 await goBackTo(charPath);
                 if (!r.entries) { failed.push(title); continue; }
                 entries.push(...r.entries);
-                done.push(`${title} ${r.entries.length}개`);
+                const skipped = (r.stats && r.stats.skipped) || 0;
+                sources.push({ title, count: r.entries.length, skipped, partial: !!r.partial });
+                done.push(`${title} ${r.entries.length}개${skipped ? ` (본문 없는 ${skipped}개 건너뜀)` : ''}${r.partial ? ' ⚠일부만 읽혔을 수 있음' : ''}`);
             }
 
             toast('📤 SillyTavern으로 전송 중...', false, 30000);
             const body = { url: charHref, nativeApiData: apiData };
-            if (entries.length) body.lorebook = { entries };
+            if (entries.length) body.lorebook = { entries, sources };
+            if (chosen.length) body.lorebookReport = { total: chosen.length, ok: sources.length, failed };
             const json = await stPost('/api/plugins/janitor/fetch-and-save', body);
             toast(`✅ "${json.charName}" ST에 저장 완료!`
                 + (json.worldName ? `\n🔗 로어북 "${json.worldName}" (${json.worldCount}개) 연결됨\n   (${done.join(', ')})` : '')
-                + (failed.length ? `\n⚠️ 읽지 못한 로어북: ${failed.join(', ')}\n${failMsg().split('\n')[1] || ''}` : ''),
+                + (failed.length ? `\n⚠️ 읽지 못한 로어북 ${failed.length}/${chosen.length}권: ${failed.join(', ')}\n${failMsg().split('\n')[1] || ''}` : ''),
                 !!failed.length && !entries.length, 10000);
         } catch (e) {
             toast(`❌ ${e.message}`, true);
