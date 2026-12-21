@@ -4,6 +4,189 @@ const fs   = require('fs');
 const path = require('path');
 const info = { id: 'janitor', name: 'JanitorAI Proxy', description: 'JannyAI 우회 추출 백엔드' };
 
+// ── 설정 (SillyTavern 확장 패널에서 켜고 끈다) ─────────────────────────
+// 패널이 /api/plugins/janitor/settings 로 저장하고, 가져올 때마다 여기서 읽는다.
+const SETTINGS_FILE = path.join(__dirname, 'janitor-settings.json');
+const DEFAULT_SETTINGS = {
+    onlySheet: true,   // 사담 다 빼고 "그리팅 + 캐릭터 시트"만 가져오기
+    verboseLog: false,   // 서버 콘솔에 상세 로그(DEBUG, 단계별 진행)를 모두 보여줄지. 기본은 가져오기 1건당 한 줄 요약만.
+};
+function loadSettings() {
+    let saved = {};
+    try { saved = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8')); } catch (e) { /* 기본값 */ }
+    return {
+        onlySheet: typeof saved.onlySheet === 'boolean' ? saved.onlySheet : DEFAULT_SETTINGS.onlySheet,
+        verboseLog: typeof saved.verboseLog === 'boolean' ? saved.verboseLog : DEFAULT_SETTINGS.verboseLog,
+        // 아래 셋은 패널에서 고르지 않고 항상 켜져 있다.
+        cleanName: true,
+        pronounMacros: true,
+        removeCredit: true,
+    };
+}
+function saveSettings(patchObj) {
+    const cur = loadSettings();
+    const next = { onlySheet: cur.onlySheet, verboseLog: cur.verboseLog };
+    if (typeof patchObj?.verboseLog === 'boolean') next.verboseLog = patchObj.verboseLog;
+    if (typeof patchObj?.onlySheet === 'boolean') next.onlySheet = patchObj.onlySheet;
+    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(next, null, 2));
+    return loadSettings();
+}
+
+// 상세 로그: 패널의 '서버 로그 자세히 보기'를 켰거나 환경변수 JANITOR_VERBOSE=1 일 때만 출력한다.
+function dlog(...args) {
+    try { if (loadSettings().verboseLog || process.env.JANITOR_VERBOSE === '1') console.log(...args); } catch (e) { /* 무시 */ }
+}
+
+// ── 캐릭터 이름 읽어오기 ─────────────────────────────────────────
+// 재니터 제목은 제작자 마음대로라서 제목보다 "캐릭터 시트에 적힌 이름"을 먼저 본다.
+//   시트에 "Name: Rhodes Hale" 같은 줄이 있으면 그 이름
+//   없으면 제목의 "이름 | 설정" 구분자(|, ||, ×, " - ") 앞 덩어리 (풀네임 유지)
+//   그것도 없으면 짧은 제목 → 재니터 이름(chat_name) → 장식 기호(✰ ★ ♡ ...) 앞 덩어리 → 제목
+// 이름은 풀네임이 아니라 첫 이름만 쓰고(Ares Darkh → Ares), "Rhodes" 처럼 첫 글자만 대문자로 맞춘다. (전부 대문자/전부 소문자인 단어만. McDonald 같은 건 그대로)
+const NAME_SEP_STRONG = /\s*(?:\|+|｜+|×|✕)\s*|\s[-–—]\s/;
+const NAME_SEP_DECOR  = /\s*[✰★☆✦✧♡♥❤❥☾☽✿❀♪♫]+\s*/u;
+
+function normalizeNameCase(s) {
+    return String(s || '').trim().split(/(\s+)/).map((w) => {
+        const letters = w.replace(/[^\p{L}]/gu, '');
+        if (letters.length < 2) return w;                                   // "I", 기호, 공백
+        if (w !== w.toUpperCase() && w !== w.toLowerCase()) return w;       // 섞여 있으면 그대로
+        return w.toLowerCase().replace(/(^|['’-])(\p{L})/gu, (m, a, b) => a + b.toUpperCase());
+    }).join('');
+}
+
+// "new chapter RHODES" → "RHODES" : 맨 앞의 소문자 꾸밈말을 떼고 이름다운 부분만 남긴다.
+function dropLeadingLowercaseWords(chunk) {
+    const w = chunk.trim().split(/\s+/);
+    while (w.length > 1 && /^\p{Ll}/u.test(w[0]) && w.slice(1).some(x => /^\p{Lu}/u.test(x))) w.shift();
+    return w.join(' ');
+}
+
+// 풀네임이 아니라 이름만: "Ares Darkh" → "Ares". (다인캐 "Arthur & Gunnar" 는 finish() 에서 멤버별로 처리)
+// (Dr. / Mr. / Lord 같은 호칭은 뒤 단어까지 붙여 둔다: "Dr. Strange")
+const HONORIFIC_RE = /^(?:dr|mr|mrs|ms|miss|prof|sir|lord|lady|dame|capt|captain|det|detective|officer|coach)\.?$/i;
+// 다인캐: "Arthur & Gunnar" 처럼 이름 여러 개가 & / + / and 로 묶여 있으면 하나의 이름으로 본다.
+const MULTI_SPLIT = /\s*(?:&|＆|\+|\band\b|\bund\b)\s*/i;
+function splitMulti(s) {
+    const parts = String(s || '').split(MULTI_SPLIT).map(x => x.trim()).filter(Boolean);
+    if (parts.length < 2 || parts.length > 4) return null;
+    if (!parts.every(x => x.split(/\s+/).length <= 3 && /\p{L}/u.test(x))) return null;
+    return parts;
+}
+// 제목 어딘가에 들어 있는 "Name & Name" 덩어리를 찾는다. (대문자로 시작하는 1~2단어 이름 두 개)
+const MULTI_IN_TITLE = /(\p{Lu}[\p{L}'’-]*(?:\s+\p{Lu}[\p{L}'’-]*)?)\s*(?:&|＆|\+)\s*(\p{Lu}[\p{L}'’-]*(?:\s+\p{Lu}[\p{L}'’-]*)?)/u;
+
+function firstNameOnly(s) {
+    const w = String(s || '').trim().split(/\s+/).filter(Boolean);
+    if (!w.length) return '';
+    let out = w[0];
+    if (HONORIFIC_RE.test(out) && w[1]) out += ' ' + w[1];
+    return out.replace(/[,;:&]+$/, '');
+}
+
+function nameFromSheet(text) {
+    const head = String(text || '').slice(0, 6000);
+    const m = head.match(/^[ \t>#*_\-\[<]*(?:full[ \t]*name|character[ \t]*name|name|이름)[ \t*_\]>]*[:：=\-–—][ \t*_]*([^\n,(（\[\]/|;{}]{2,40})/im);
+    if (!m) return '';
+    const v = m[1].replace(/["“][^"”]*["”]/g, ' ').replace(/[*_"“”]+/g, '').replace(/[.。]+$/, '').replace(/\s+/g, ' ').trim();
+    if (!v || v.includes('{{') || v.split(/\s+/).length > 5) return '';
+    return v;
+}
+
+// 시트에 적힌 캐릭터 이름들 (첫 단어 기준, 중복 제거). 2명 이상이면 "다중 봇"(시나리오/맨션 봇 등)으로 본다.
+function sheetNameSet(text) {
+    const re = /^[ \t>#*_\-\[<]*(?:full[ \t]*name|character[ \t]*name|name|이름)[ \t*_\]>]*[:：=\-–—][ \t*_]*([^\n,(（\[\]/|;{}]{2,40})/gim;
+    const out = new Set();
+    const src = String(text || '').slice(0, 40000);
+    let m;
+    while ((m = re.exec(src)) !== null) {
+        const v = m[1].replace(/["“][^"”]*["”]/g, ' ').replace(/[*_"“”]+/g, '').replace(/[.。]+$/, '').replace(/\s+/g, ' ').trim();
+        if (!v || v.includes('{{') || v.split(/\s+/).length > 5) continue;
+        out.add(v.split(/\s+/)[0].toLowerCase());
+    }
+    return out;
+}
+
+function resolveCharName(title, chatName, sheetText) {
+    const t = String(title || '').trim();
+    if (!t || !loadSettings().cleanName) return t;
+    const c = String(chatName || '').trim();
+    const words = (s) => s.split(/\s+/).filter(Boolean).length;
+    // 다인캐("Arthur & Gunnar")는 멤버마다 첫 이름만 남기고 " & "로 이어 붙인다. 한 명이면 첫 이름만.
+    const finish = (s) => {
+        const multi = splitMulti(s);
+        if (multi) return multi.map(x => firstNameOnly(normalizeNameCase(x))).filter(Boolean).join(' & ') || t;
+        return firstNameOnly(normalizeNameCase(s)) || t;
+    };
+
+    const sheetName = nameFromSheet(sheetText);
+    // ⓪ 다인캐: 재니터 채팅 이름이 이미 "A & B" 이거나, (| 같은 강한 구분자가 없는) 제목 안에 "A & B" 가 있고
+    //    시트/채팅 이름이 그 멤버 중 하나면 합쳐서 유지한다. (예: "Not Your Birthday Party ✰ Arthur & Gunnar" → "Arthur & Gunnar")
+    if (splitMulti(c)) return finish(c);
+    if (!NAME_SEP_STRONG.test(t)) {
+        const m = t.match(MULTI_IN_TITLE);
+        if (m) {
+            const hint = (sheetName || c || '').split(/\s+/)[0].toLowerCase();
+            if (!hint || `${m[1]} ${m[2]}`.toLowerCase().includes(hint)) return finish(`${m[1]} & ${m[2]}`);
+        }
+    }
+    // ⓪-2 다중 봇: 시트에 캐릭터가 2명 이상이면 "첫 번째 캐릭터 이름"이 아니라 제목의 대표 이름을 쓴다.
+    //      (예: "Helcrest Manor | SUNCREST [FULL VER.]" → "Helcrest Manor", 시트 첫 캐릭터가 Lucien 이어도)
+    //      제목 앞부분이 시트 속 캐릭터 이름이면(예: "Ares Darkh | ...") 평소처럼 이름만 쓴다.
+    const sheetNames = sheetNameSet(sheetText);
+    if (sheetNames.size >= 2) {
+        let seg = t;
+        if (NAME_SEP_STRONG.test(t)) seg = dropLeadingLowercaseWords(t.split(NAME_SEP_STRONG)[0]);
+        else if (NAME_SEP_DECOR.test(t)) seg = t.split(NAME_SEP_DECOR)[0].trim();
+        seg = seg.replace(/\s*[\[(【（][^\])】）]*[\])】）]?\s*$/u, '').trim();   // 끝의 [FULL VER.] 같은 꼬리표
+        if (seg && splitMulti(seg)) return finish(seg);   // 제목 앞부분이 이미 "A & B" 형태의 다인캐 이름
+        const firstWord = seg.split(/\s+/)[0].toLowerCase();
+        if (seg && !sheetNames.has(firstWord)) return normalizeNameCase(seg);
+    }
+    // ① 시트의 Name: 줄
+    if (sheetName) return finish(sheetName);
+    // ② 제목의 이름 | 설정 구분자
+    if (NAME_SEP_STRONG.test(t)) {
+        const first = dropLeadingLowercaseWords(t.split(NAME_SEP_STRONG)[0]);
+        if (first) return finish(first);
+    }
+    // ③ 짧고 평범한 제목
+    if (words(t) <= 3 && !NAME_SEP_DECOR.test(t)) return finish(t);
+    // ④ 재니터 이름(chat_name)
+    if (c) return finish(c);
+    // ⑤ 장식 기호 앞 덩어리
+    if (NAME_SEP_DECOR.test(t)) {
+        const first = t.split(NAME_SEP_DECOR)[0].trim();
+        if (first) return finish(first);
+    }
+    return finish(t);
+}
+
+// ── "사담 빼고 그리팅 + 캐릭터 시트만" ───────────────────────────
+// 체크하면 ST 고급 정의의 제작자 / 제작자의 메모 / 캐릭터 버전 / 포함할 태그를 비우고,
+// 재니터 공개 소개글(ST에서 "성격 요약" 칸에 들어가던 것)도 비운다.
+// 남는 것: 캐릭터 설명(시트), 첫 인사말·대체 인사말, 시나리오, 예시 대화.
+function stripToSheet(card, { blankPersonality = false } = {}) {
+    const d = card && card.data;
+    if (!d || !loadSettings().onlySheet) return;
+    const blank = (v) => typeof v !== 'string' || !v.trim();
+    d.creator = '';
+    d.character_version = '';
+    d.tags = [];
+    // 정의가 비공개인 캐릭터는 공개 소개글이 제작자 메모에만 들어 있다. 그때는 지우면 남는 게 없으니 둔다.
+    const definitionEmpty = blank(d.description) && blank(d.first_mes);
+    if (!definitionEmpty) d.creator_notes = '';
+    if (blankPersonality && !definitionEmpty) d.personality = '';
+    dlog('[Janitor] 사담 제거: 제작자·메모·버전·태그' + (blankPersonality && !definitionEmpty ? '·성격 요약' : '') + ' 비움');
+}
+
+// ST 가 카드를 직접 가져올 때 넣어 주는 값. 카드에 고정해 두면 첫 채팅 파일 이름이 매번 바뀌지 않는다.
+function humanizedDateTime(ts = Date.now()) {
+    const d = new Date(ts);
+    const p = (n, l = 2) => String(n).padStart(l, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}@${p(d.getHours())}h${p(d.getMinutes())}m${p(d.getSeconds())}s${p(d.getMilliseconds(), 3)}ms`;
+}
+
 // ── CRC32 ────────────────────────────────────────────────────────
 const CRC_TABLE = (() => {
     const t = new Uint32Array(256);
@@ -101,11 +284,11 @@ function readCharaCard(pngBuf) {
     };
 
     if (ccv3Card && agCount(ccv3Card) >= agCount(charaCard)) {
-        console.log(`[Janitor][DEBUG] ccv3 청크 사용 (alternate_greetings ${agCount(ccv3Card)}개, chara청크는 ${agCount(charaCard)}개)`);
+        dlog(`[Janitor][DEBUG] ccv3 청크 사용 (alternate_greetings ${agCount(ccv3Card)}개, chara청크는 ${agCount(charaCard)}개)`);
         return ccv3Card;
     }
     if (charaCard) {
-        console.log(`[Janitor][DEBUG] chara 청크 사용 (alternate_greetings ${agCount(charaCard)}개)`);
+        dlog(`[Janitor][DEBUG] chara 청크 사용 (alternate_greetings ${agCount(charaCard)}개)`);
         return charaCard;
     }
     return null;
@@ -193,7 +376,7 @@ function cleanCredit(s) {
 }
 
 function stripJanitorCredit(card) {
-    if (!STRIP_JANITOR_CREDIT || !card || !card.data) return;
+    if (!STRIP_JANITOR_CREDIT || !loadSettings().removeCredit || !card || !card.data) return;
     const d = card.data;
     let total = 0;
     const where = [];
@@ -208,7 +391,7 @@ function stripJanitorCredit(card) {
             return r.text;
         });
     }
-    if (total) console.log(`[Janitor] 재니터 크레딧 문구 ${total}곳 제거 (${where.join(', ')})`);
+    if (total) dlog(`[Janitor] 재니터 크레딧 문구 ${total}곳 제거 (${where.join(', ')})`);
 }
 
 // ── 첫 인사말(first_mes) 중복 제거 ───────────────────────────────────
@@ -232,13 +415,48 @@ function dedupeGreetings(card) {
         return true;
     });
     const removed = before - d.alternate_greetings.length;
-    if (removed) console.log(`[Janitor] 중복/빈 인사말 ${removed}개 제거 (대체 인사말 ${before} → ${d.alternate_greetings.length}개)`);
+    if (removed) dlog(`[Janitor] 중복/빈 인사말 ${removed}개 제거 (대체 인사말 ${before} → ${d.alternate_greetings.length}개)`);
+}
+
+// ── {{obj}} / {{sub}} / {{poss}} → {{user}} 치환 ─────────────────────
+// 재니터 카드에는 유저 대명사 매크로({{sub}} {{obj}} {{poss}})가 들어 있는 경우가 있는데,
+// ST에는 이 매크로가 없어 그대로 글자로 노출된다. 가져올 때 {{sub}} {{obj}}는 {{user}}로,
+// 소유격인 {{poss}}는 {{user}}'s 로 바꾼다. (대소문자/공백 변형 {{ Obj }} {{SUB}} 도 처리)
+// 카드의 모든 텍스트 칸과 로어북 엔트리 내용에 적용된다. 확장 패널에서 끌 수 있다.
+const PRONOUN_MACRO_TEST_RE = /\{\{\s*(?:obj|sub|poss)\s*\}\}/i;
+const PRONOUN_MACRO_RE      = /\{\{\s*(?:obj|sub|poss)\s*\}\}/gi;
+
+function replacePronounMacrosIn(s) {
+    if (typeof s !== 'string' || !PRONOUN_MACRO_TEST_RE.test(s)) return { text: s, n: 0 };
+    let n = 0;
+    const text = s.replace(PRONOUN_MACRO_RE, (m) => {
+        n++;
+        return /poss/i.test(m) ? "{{user}}'s" : '{{user}}';
+    });
+    return { text, n };
+}
+
+function replacePronounMacros(card) {
+    if (!loadSettings().pronounMacros || !card || !card.data) return;
+    const d = card.data;
+    let total = 0;
+    const where = [];
+    for (const k of ['description', 'personality', 'scenario', 'first_mes', 'mes_example', 'system_prompt', 'post_history_instructions']) {
+        const r = replacePronounMacrosIn(d[k]);
+        if (r.n) { d[k] = r.text; total += r.n; where.push(`${k}×${r.n}`); }
+    }
+    if (Array.isArray(d.alternate_greetings)) {
+        d.alternate_greetings = d.alternate_greetings.map((g, i) => {
+            const r = replacePronounMacrosIn(g);
+            if (r.n) { total += r.n; where.push(`alternate_greetings[${i}]×${r.n}`); }
+            return r.text;
+        });
+    }
+    if (total) dlog(`[Janitor] {{obj}}/{{sub}}→{{user}}, {{poss}}→{{user}}'s 치환 ${total}곳 (${where.join(', ')})`);
 }
 
 function init(router) {
-    console.log("================================================");
-    console.log("[Janitor 플러그인] 🟢 백엔드 서버 완벽 로드 완료!");
-    console.log("================================================");
+    console.log("[Janitor] 🟢 플러그인 로드 완료");
 
     // 0-A. 네이티브 JanitorAI 캐릭터 데이터 → V2 카드 변환
     // 주의: 이 API(hampter/characters/{uuid})는 Cloudflare 봇 감지가 걸려 있어
@@ -289,7 +507,7 @@ function init(router) {
             const v = src[k];
             lens[k] = typeof v === 'string' ? v.length : (Array.isArray(v) ? `[${v.length}]` : typeof v);
         }
-        console.log('[Janitor][DEBUG] 네이티브 응답 필드(길이):', JSON.stringify(lens));
+        dlog('[Janitor][DEBUG] 네이티브 응답 필드(길이):', JSON.stringify(lens));
 
         // 주의: JanitorAI 네이티브 API는 description/personality 필드의 내용물이
         // ST가 기대하는 것과 반대로 들어있다(description에 실제 성격/서사가,
@@ -309,7 +527,7 @@ function init(router) {
         const definitionHidden = !jPersonality && !jScenario && !jFirst && !jExample;
 
         // 비어 있는 이유를 가려내기 위한 진단: 사이트가 보내준 공개/제한 플래그의 실제 값을 남긴다.
-        console.log('[Janitor][DEBUG] 플래그:', ['showdefinition', 'showDefinitionOverride', 'is_nsfw', 'is_explicit_for_anon', 'is_public'].map(k => `${k}=${src[k]}`).join(', '));
+        dlog('[Janitor][DEBUG] 플래그:', ['showdefinition', 'showDefinitionOverride', 'is_nsfw', 'is_explicit_for_anon', 'is_public'].map(k => `${k}=${src[k]}`).join(', '));
         if (definitionHidden) {
             console.log(src.showdefinition === false
                 ? '[Janitor] 판정: showdefinition=false → 작가가 정의 공개를 꺼 둔 캐릭터로 보입니다. 사이트가 정의를 내려주지 않아 가져올 수 없습니다.'
@@ -403,7 +621,7 @@ function init(router) {
         });
         if (!res.ok) throw new Error(`JannyAI HTTP ${res.status}`);
         const data = await res.json();
-        console.log('[Janitor][DEBUG] JannyAI 원본 응답 전체:', JSON.stringify(data));
+        dlog('[Janitor][DEBUG] JannyAI 원본 응답 전체:', JSON.stringify(data));
         if (data.status !== 'ok' || !data.downloadUrl) throw new Error('downloadUrl 없음');
         return { downloadUrl: data.downloadUrl, raw: data };
     }
@@ -420,10 +638,10 @@ function init(router) {
         try {
             data = JSON.parse(rawText);
         } catch (parseErr) {
-            console.log(`[Janitor][DEBUG] datacat 응답이 JSON이 아님. 앞부분 300자: ${rawText.slice(0, 300)}`);
+            dlog(`[Janitor][DEBUG] datacat 응답이 JSON이 아님. 앞부분 300자: ${rawText.slice(0, 300)}`);
             throw parseErr;
         }
-        console.log('[Janitor][DEBUG] datacat 원본 응답 전체:', JSON.stringify(data));
+        dlog('[Janitor][DEBUG] datacat 원본 응답 전체:', JSON.stringify(data));
         const dlUrl = data.downloadUrl || data.url || data.download_url;
         if (!dlUrl) throw new Error('datacat URL 없음');
         return { downloadUrl: dlUrl, raw: data };
@@ -440,10 +658,10 @@ function init(router) {
                 if (!r.ok) throw new Error(`PNG 다운로드 HTTP ${r.status}`);
                 const card = toV2Card(readCharaCard(Buffer.from(await r.arrayBuffer())));
                 if (card && (!isBlank(card.data.description) || !isBlank(card.data.first_mes))) {
-                    console.log(`[Janitor] ✅ ${label}에서 정의 데이터 확보`);
+                    dlog(`[Janitor] ✅ ${label}에서 정의 데이터 확보`);
                     return { card, source: label };
                 }
-                console.log(`[Janitor] ${label} 카드에도 정의가 비어 있음`);
+                dlog(`[Janitor] ${label} 카드에도 정의가 비어 있음`);
             } catch (e) {
                 console.log(`[Janitor] ${label} 실패: ${e.message}`);
             }
@@ -455,7 +673,7 @@ function init(router) {
     // 참고: JanitorAI의 로어북(Scripts)과 datacat의 'core' 추출 경로는 모두
     // 로그인 세션(Cloudflare 포함) 인증이 필요해 서버 단독으로는 접근할 수 없는 것이
     // 실측으로 확인되어, 이 기능은 PNG(대체 인사말 포함) 추출에 집중한다.
-    async function buildFinalPng(uuid, characterPageUrl, nativeApiData) {
+    async function buildFinalPng(uuid, characterPageUrl, nativeApiData, opts = {}) {
         let avatarPngBuf = null;
         let source = 'unknown';
         let nativeCard = null;
@@ -470,7 +688,7 @@ function init(router) {
                 nativeCard = nativeToV2Card(nativeApiData);
                 avatarPngBuf = await fetchAvatarAsPng(nativeSrc.avatar);
                 source = 'native';
-                console.log('[Janitor] ✅ 네이티브(브라우저 fetch) 데이터로 카드+아바타 확보 완료');
+                dlog('[Janitor] ✅ 네이티브(브라우저 fetch) 데이터로 카드+아바타 확보 완료');
             } catch (e0) {
                 console.log(`[Janitor] 네이티브 데이터 처리 실패(${e0.message}), datacat/JannyAI로 폴백...`);
             }
@@ -499,14 +717,14 @@ function init(router) {
             const r = await tryDatacat(uuid);
             downloadUrl = r.downloadUrl;
             source = 'datacat';
-            console.log('[Janitor] ✅ datacat PNG URL 획득');
+            dlog('[Janitor] ✅ datacat PNG URL 획득');
         } catch (e1) {
             console.log(`[Janitor] datacat 실패(${e1.message}), JannyAI 시도...`);
             try {
                 const r = await tryJannyApi(uuid);
                 downloadUrl = r.downloadUrl;
                 source = 'janny';
-                console.log('[Janitor] ✅ JannyAI PNG URL 획득');
+                dlog('[Janitor] ✅ JannyAI PNG URL 획득');
             } catch (e2) {
                 console.log(`[Janitor] JannyAI도 실패(${e2.message})`);
             }
@@ -516,7 +734,7 @@ function init(router) {
             const pngRes = await fetch(downloadUrl, { headers: BROWSER_HEADERS });
             if (pngRes.ok) {
                 avatarPngBuf = Buffer.from(await pngRes.arrayBuffer());
-                console.log(`[Janitor] ✅ 아바타 PNG ${avatarPngBuf.length} bytes (소스: ${source})`);
+                dlog(`[Janitor] ✅ 아바타 PNG ${avatarPngBuf.length} bytes (소스: ${source})`);
             } else {
                 console.log(`[Janitor] 아바타 PNG 다운로드 실패 HTTP ${pngRes.status}`);
             }
@@ -536,18 +754,38 @@ function init(router) {
             card = readCharaCard(avatarPngBuf);
             if (card) {
                 const rawAg = card.data?.alternate_greetings || card.alternate_greetings || [];
-                console.log(`[Janitor][DEBUG] PNG 임베드 카드의 alternate_greetings 개수: ${rawAg.length}`);
+                dlog(`[Janitor][DEBUG] PNG 임베드 카드의 alternate_greetings 개수: ${rawAg.length}`);
             } else {
-                console.log('[Janitor][DEBUG] PNG에 chara/ccv3 텍스트 청크 자체가 없음');
+                dlog('[Janitor][DEBUG] PNG에 chara/ccv3 텍스트 청크 자체가 없음');
             }
             card = toV2Card(card);
             if (!card) {
                 card = { spec: 'chara_card_v2', spec_version: '2.0', data: { name: uuid } };
             }
         }
-        console.log(`[Janitor] 카드 변환: spec=${card.spec} v=${card.spec_version} (소스: ${source})`);
+        dlog(`[Janitor] 카드 변환: spec=${card.spec} v=${card.spec_version} (소스: ${source})`);
         stripJanitorCredit(card);
         dedupeGreetings(card);
+        replacePronounMacros(card);
+
+        // 이름 정리 ("Ares | stalker × stalker" → "Ares")
+        const rawName = card.data.name;
+        let nativeSrc0 = {};
+        try { nativeSrc0 = unwrapNative(nativeApiData) || {}; } catch (e) { /* 네이티브 데이터 없음 */ }
+        card.data.name = resolveCharName(rawName, nativeSrc0.chat_name, `${card.data.description || ''}\n${card.data.personality || ''}`);
+
+        // 사담 제거 (ST 패널 체크박스)
+        stripToSheet(card, { blankPersonality: !!nativeCard });
+        if (!card.create_date) card.create_date = new Date().toISOString();
+        if (!card.chat) card.chat = `${card.data.name || uuid} - ${humanizedDateTime()}`;
+
+        // 로어북이 같이 왔으면 World Info 로 저장하고 캐릭터의 "주 로어북"으로 연결한다.
+        let worldName = null;
+        if (typeof opts.worldSaver === 'function') {
+            worldName = opts.worldSaver(card.data.name || uuid);
+            card.data.extensions = { ...(card.data.extensions || {}), world: worldName };
+            dlog(`[Janitor] 🔗 로어북 "${worldName}" 을(를) 캐릭터에 연결`);
+        }
 
         // V2 카드를 PNG에 다시 임베드 (chara + ccv3 둘 다 교체하여 충돌 방지)
         const newB64 = Buffer.from(JSON.stringify(card), 'utf8').toString('base64');
@@ -556,6 +794,9 @@ function init(router) {
         return {
             pngBuf,
             charName: card.data.name || uuid,
+            worldName,
+            rawName,
+            card,
             warnings
         };
     }
@@ -576,7 +817,7 @@ function init(router) {
                 key,
                 keysecondary: [],
                 comment: e.comment || e.name || e.entry_name || '',
-                content: stripHtml(e.content || ''),
+                content: loadSettings().pronounMacros ? replacePronounMacrosIn(stripHtml(e.content || '')).text : stripHtml(e.content || ''),
                 constant: !!e.constant,
                 selective: true,
                 selectiveLogic: 0,
@@ -629,23 +870,123 @@ function init(router) {
         return candidate;
     }
 
+    // ── 로어북(World Info) 파일 저장 (두 라우트가 같이 쓴다) ─────────
+    function saveWorldFile(req, bookName, entries) {
+        if (!Array.isArray(entries) || entries.length === 0) throw new Error('엔트리 데이터가 없습니다.');
+        // (v2.6.3) 엔트리 중복 제거는 하지 않는다: 키/내용이 같아 보여도 의도된 엔트리일 수 있고, 제거 때문에 일부가 빠지는 문제가 있었다.
+        // ST 1.12+ 멀티유저 구조: req.user.directories.worlds
+        const worldsDir = req.user?.directories?.worlds;
+        if (!worldsDir) {
+            console.error('[Janitor] req.user.directories.worlds 를 찾을 수 없음.');
+            throw new Error('worlds 디렉토리를 찾을 수 없습니다 (req.user.directories.worlds 없음). ST 버전을 확인하세요.');
+        }
+        if (!fs.existsSync(worldsDir)) fs.mkdirSync(worldsDir, { recursive: true });
+
+        const safeName = sanitizeFileName(bookName || 'JanitorLorebook');
+        let candidate  = path.join(worldsDir, `${safeName}.json`);
+        let n = 1;
+        while (fs.existsSync(candidate)) {
+            candidate = path.join(worldsDir, `${safeName}_${n}.json`);
+            n++;
+        }
+        fs.writeFileSync(candidate, JSON.stringify(janitorEntriesToWorldInfo(entries), null, 2));
+        console.log(`[Janitor] ✅ 로어북 저장 완료: ${candidate} (엔트리 ${entries.length}개)`);
+        return { fileName: path.basename(candidate, '.json'), count: entries.length };
+    }
+
+    // ── 설정 읽기/쓰기 (ST 확장 패널용) ───────────────────────────
+    // ── 진단: 서버가 보는 채팅 파일 상태 (확장 패널의 '저장 진단 로그'가 오류 시 자동으로 호출) ──
+    //   크기 / 첫 줄 파싱 여부 / 헤더 slug / BOM·CRLF / 같은 폴더의 채팅 파일 목록(개수)
+    router.get('/chat-diag', (req, res) => {
+        try {
+            const chatsDir = req.user?.directories?.chats;
+            if (!chatsDir) return res.status(500).json({ error: 'chats 폴더를 찾을 수 없음' });
+            const avatar = String(req.query.avatar || '').replace(/\.png$/i, '');
+            const fileName = String(req.query.file || '');
+            let safe;
+            try { safe = require('sanitize-filename')(`${fileName}.jsonl`); }
+            catch (e) { safe = `${fileName}.jsonl`.replace(/[\\/:*?"<>|\u0000-\u001f]/g, ''); }
+            const dir = path.join(chatsDir, avatar);
+            const full = path.join(dir, safe);
+            const root = path.resolve(chatsDir) + path.sep;
+            if (!path.resolve(full).startsWith(root)) return res.status(400).json({ error: 'bad path' });
+
+            // light=1: 저장 직전 사전 확인용. 첫 줄(헤더)만 읽어서 slug 만 돌려준다. (긴 채팅에서도 가볍게)
+            if (String(req.query.light || '') === '1') {
+                if (!fs.existsSync(full)) return res.json({ exists: false });
+                const size = fs.statSync(full).size;
+                if (size === 0) return res.json({ exists: true, size, firstLineOk: false, headerIntegrity: null });
+                const CH = 65536;
+                const fd = fs.openSync(full, 'r');
+                let head;
+                try {
+                    const b = Buffer.alloc(Math.min(CH, size));
+                    const n = fs.readSync(fd, b, 0, b.length, 0);
+                    head = b.slice(0, n).toString('utf8');
+                } finally { fs.closeSync(fd); }
+                let nl = head.indexOf('\n');
+                if (nl < 0 && size > CH) { head = fs.readFileSync(full, 'utf8'); nl = head.indexOf('\n'); }
+                const line = (nl < 0 ? head : head.slice(0, nl)).replace(/^\uFEFF/, '').replace(/\r$/, '');
+                let obj = null;
+                try { obj = JSON.parse(line); } catch (e) { /* 파싱 실패 */ }
+                return res.json({
+                    exists: true, size,
+                    firstLineOk: !!obj && typeof obj === 'object' && !Array.isArray(obj),
+                    headerIntegrity: (obj && obj.chat_metadata && obj.chat_metadata.integrity) || null,
+                });
+            }
+
+            const dirFiles = fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')) : null;
+            if (!fs.existsSync(full)) return res.json({ exists: false, dirCount: dirFiles ? dirFiles.length : null, dirFiles: dirFiles ? dirFiles.slice(-10) : null });
+
+            const st = fs.statSync(full);
+            const buf = fs.readFileSync(full);
+            const text = buf.toString('utf8');
+            const nl = text.indexOf('\n');
+            const first = (nl < 0 ? text : text.slice(0, nl)).replace(/^\uFEFF/, '').replace(/\r$/, '');
+            let parsed = null;
+            try { parsed = JSON.parse(first); } catch (e) { /* 파싱 실패 */ }
+            res.json({
+                exists: true,
+                size: st.size,
+                mtime: st.mtime.toISOString(),
+                lines: text.split('\n').length,
+                bom: text.charCodeAt(0) === 0xFEFF,
+                crlf: /\r\n/.test(text.slice(0, 4000)),
+                firstLineOk: !!parsed && typeof parsed === 'object' && !Array.isArray(parsed),
+                headerIntegrity: (parsed && parsed.chat_metadata && parsed.chat_metadata.integrity) || null,
+                headHex: buf.slice(0, 16).toString('hex'),
+                dirCount: dirFiles ? dirFiles.length : null,
+                dirFiles: dirFiles ? dirFiles.slice(-10) : null,
+            });
+        } catch (err) {
+            res.status(500).json({ error: err.message });
+        }
+    });
+
+    router.get('/settings', (req, res) => res.json({ success: true, settings: loadSettings() }));
+    router.post('/settings', (req, res) => {
+        try {
+            res.json({ success: true, settings: saveSettings(req.body || {}) });
+        } catch (err) {
+            console.error('[Janitor 플러그인 에러]', err.message);
+            res.status(500).json({ success: false, error: err.message });
+        }
+    });
+
     // ── 메인 라우트: 추출 + ST characters 폴더에 직접 저장 ─────────
     // ST의 /api/characters/import 를 거치지 않고 파일을 직접 써서
     // "Unsupported format: undefined" 문제를 원천적으로 회피한다.
+    // body.lorebook = { entries, bookName? } 가 같이 오면 로어북을 저장하고 캐릭터에 연결한다.
     router.post('/fetch-and-save', async (req, res) => {
         try {
-            const { url, nativeApiData } = req.body;
+            const { url, nativeApiData, lorebook, lorebookReport } = req.body;
             if (!url) return res.status(400).json({ success: false, error: 'URL이 필요합니다.' });
 
             const m = url.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i);
             if (!m) return res.status(400).json({ success: false, error: 'URL에서 UUID를 찾을 수 없습니다.' });
             const uuid = m[0];
 
-            const { pngBuf, charName, warnings } = await buildFinalPng(uuid, url, nativeApiData);
-
-            // ST 1.12+ 멀티유저 구조: req.user.directories.characters 가
-            // 현재 로그인한 유저의 캐릭터 폴더 절대경로를 제공한다.
-            // (단일 유저 모드에서도 default-user 기준으로 채워짐)
             const charactersDir = req.user?.directories?.characters;
             if (!charactersDir) {
                 console.error('[Janitor] req.user.directories.characters 를 찾을 수 없음. ST 버전이 너무 오래되었거나 미들웨어 순서 문제일 수 있음.');
@@ -655,6 +996,17 @@ function init(router) {
                 });
             }
 
+            let worldCount = 0;
+            const worldSaver = (Array.isArray(lorebook?.entries) && lorebook.entries.length)
+                ? (charName) => {
+                    const r = saveWorldFile(req, (lorebook.bookName || '').trim() || charName, lorebook.entries);
+                    worldCount = r.count;
+                    return r.fileName;
+                }
+                : null;
+
+            const { pngBuf, charName, worldName, rawName, card: finalCard, warnings } = await buildFinalPng(uuid, url, nativeApiData, { worldSaver });
+
             if (!fs.existsSync(charactersDir)) {
                 fs.mkdirSync(charactersDir, { recursive: true });
             }
@@ -663,12 +1015,32 @@ function init(router) {
             const finalPath = getUniquePath(charactersDir, safeName);
 
             fs.writeFileSync(finalPath, pngBuf);
-            console.log(`[Janitor] ✅ 캐릭터 파일 저장 완료: ${finalPath}`);
+
+            // 가져오기 1건당 한 줄 요약 (자세한 단계는 '서버 로그 자세히 보기'를 켜면 보인다)
+            {
+                const bits = [];
+                if (rawName && rawName !== charName) bits.push(`이름 "${rawName}" → "${charName}"`);
+                if (worldName) {
+                    // 로어북: 저장된 엔트리 수 / 읽은 책 수 / 책별 개수 (빠진 게 있으면 서버 콘솔에서 바로 보이게)
+                    const src = Array.isArray(lorebook?.sources) ? lorebook.sources : [];
+                    const per = src.map(x => `${String(x.title || '').slice(0, 24)} ${x.count}${x.skipped ? `(−${x.skipped})` : ''}${x.partial ? '⚠' : ''}`).join(', ');
+                    const rep = lorebookReport && Number.isFinite(lorebookReport.total) ? ` · ${lorebookReport.ok}/${lorebookReport.total}권` : '';
+                    bits.push(`로어북 "${worldName}" ${worldCount}개${rep}${per ? ` [${per}]` : ''}`);
+                }
+                console.log(`[Janitor] ✅ "${charName}" 가져오기 완료 → ${path.basename(finalPath)}${bits.length ? ' (' + bits.join(' · ') + ')' : ''}`);
+            }
+
+            // 읽지 못한 로어북이 있으면 따로 경고 (한 줄 요약에 묻히지 않게)
+            if (lorebookReport && Array.isArray(lorebookReport.failed) && lorebookReport.failed.length) {
+                console.log(`[Janitor] ⚠️ 로어북 ${lorebookReport.failed.length}/${lorebookReport.total}권을 읽지 못함: ${lorebookReport.failed.join(', ')}`);
+            }
 
             res.json({
                 success:  true,
                 charName: charName,
                 fileName: path.basename(finalPath),
+                worldName,
+                worldCount,
                 warnings: warnings || []
             });
 
@@ -677,6 +1049,7 @@ function init(router) {
             res.status(500).json({ success: false, error: err.message });
         }
     });
+
     // ── 메인 라우트: 로어북(Scripts) 엔트리 → ST World Info로 저장 ──
     router.post('/save-worldbook', async (req, res) => {
         try {
@@ -684,36 +1057,8 @@ function init(router) {
             if (!Array.isArray(entries) || entries.length === 0) {
                 return res.status(400).json({ success: false, error: '엔트리 데이터가 없습니다.' });
             }
-
-            // ST 1.12+ 멀티유저 구조: req.user.directories.worlds
-            const worldsDir = req.user?.directories?.worlds;
-            if (!worldsDir) {
-                console.error('[Janitor] req.user.directories.worlds 를 찾을 수 없음.');
-                return res.status(500).json({
-                    success: false,
-                    error: 'worlds 디렉토리를 찾을 수 없습니다 (req.user.directories.worlds 없음). ST 버전을 확인하세요.'
-                });
-            }
-            if (!fs.existsSync(worldsDir)) fs.mkdirSync(worldsDir, { recursive: true });
-
-            const safeName  = sanitizeFileName(bookName || 'JanitorLorebook');
-            let candidate   = path.join(worldsDir, `${safeName}.json`);
-            let n = 1;
-            while (fs.existsSync(candidate)) {
-                candidate = path.join(worldsDir, `${safeName}_${n}.json`);
-                n++;
-            }
-
-            const wiData = janitorEntriesToWorldInfo(entries);
-            fs.writeFileSync(candidate, JSON.stringify(wiData, null, 2));
-            console.log(`[Janitor] ✅ 로어북 저장 완료: ${candidate} (엔트리 ${entries.length}개)`);
-
-            res.json({
-                success:  true,
-                fileName: path.basename(candidate, '.json'),
-                count:    entries.length
-            });
-
+            const r = saveWorldFile(req, bookName, entries);
+            res.json({ success: true, fileName: r.fileName, count: r.count });
         } catch (err) {
             console.error('[Janitor 플러그인 에러]', err.message);
             res.status(500).json({ success: false, error: err.message });
@@ -721,4 +1066,4 @@ function init(router) {
     });
 }
 
-module.exports = { init, info };
+module.exports = { init, info, _test: { loadSettings, saveSettings, resolveCharName } };

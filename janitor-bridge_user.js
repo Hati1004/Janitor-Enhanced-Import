@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         JanitorAI → SillyTavern Bridge
 // @namespace    jai-st-bridge
-// @version      1.7.3
+// @version      2.3.0
 // @description  janitorai.com 캐릭터/로어북 페이지에서 데이터를 same-origin으로 가져와 로컬 SillyTavern 플러그인으로 바로 전송합니다. (토큰 자동 감지)
 // @match        https://janitorai.com/*
 // @match        https://jani.com/*
@@ -46,6 +46,17 @@
                     if (m) window.postMessage({ __jaiEiToken: m[1], __url: String(url || '') }, '*');
                 } catch (e) { /* 무시 */ }
             };
+            // 로어북/스크립트/클론 관련 응답(또는 로어북처럼 생긴 응답)을 유저스크립트로 넘긴다.
+            const fwd = (text, method, url) => {
+                try {
+                    if (typeof text !== 'string' || text.length < 2 || text.length > 20000000) return;
+                    const u = String(url || '');
+                    const interesting = /script|lorebook|clone|duplicate|fork|copy/i.test(u);
+                    const loreLike = text.indexOf('"content"') !== -1 && /"(?:keys?|keywords)"/.test(text);
+                    if (!interesting && !loreLike) return;
+                    window.postMessage({ __jaiEiResp: { method: String(method || 'GET'), url: u, text } }, '*');
+                } catch (e) { /* 무시 */ }
+            };
             const _fetch = window.fetch;
             window.fetch = function (input, init) {
                 try {
@@ -59,11 +70,21 @@
                     }
                     if (auth) post(auth, url);
                 } catch (e) { /* 무시 */ }
-                return _fetch.apply(this, arguments);
+                const __p = _fetch.apply(this, arguments);
+                try {
+                    const __u = typeof input === 'string' ? input : ((input && input.url) || String(input));
+                    const __m = (init && init.method) || (input && typeof input === 'object' && input.method) || 'GET';
+                    __p.then((r) => { try { r.clone().text().then((t) => fwd(t, __m, __u)); } catch (e) { /* 무시 */ } }).catch(() => {});
+                } catch (e) { /* 무시 */ }
+                return __p;
             };
             const _open = XMLHttpRequest.prototype.open;
             const _set  = XMLHttpRequest.prototype.setRequestHeader;
-            XMLHttpRequest.prototype.open = function (m, u) { this.__jaiUrl = u; return _open.apply(this, arguments); };
+            XMLHttpRequest.prototype.open = function (m, u) {
+                this.__jaiUrl = u; this.__jaiMethod = m;
+                try { this.addEventListener('load', function () { try { fwd(this.responseText, this.__jaiMethod, this.__jaiUrl); } catch (e) { /* 무시 */ } }); } catch (e) { /* 무시 */ }
+                return _open.apply(this, arguments);
+            };
             XMLHttpRequest.prototype.setRequestHeader = function (k, v) {
                 if (/^authorization$/i.test(k)) post(v, this.__jaiUrl);
                 return _set.apply(this, arguments);
@@ -165,7 +186,7 @@
         });
     }
 
-    function toast(msg, isError) {
+    function toast(msg, isError, ms) {
         let el = document.getElementById('jai-bridge-toast');
         if (!el) {
             el = document.createElement('div');
@@ -179,7 +200,7 @@
         el.textContent = msg;
         el.style.display = 'block';
         clearTimeout(el._hideTimer);
-        el._hideTimer = setTimeout(() => { el.style.display = 'none'; }, isError ? 12000 : 4000);
+        el._hideTimer = setTimeout(() => { el.style.display = 'none'; }, ms || (isError ? 12000 : 4000));
     }
 
     // ── 로어북(Scripts) 엔트리 캡처 ──────────────────────────────────
@@ -210,10 +231,12 @@
     function looksLikeLorebookEntries(arr) {
         if (!Array.isArray(arr) || arr.length === 0) return false;
         if (!arr.every(x => x && typeof x === 'object' && 'content' in x)) return false;
-        return arr.some(x => LOREBOOK_MARKER_FIELDS.filter(f => f in x).length >= 2);
+        return arr.some(x => LOREBOOK_MARKER_FIELDS.filter(f => f in x).length >= 2
+            || (['keys', 'key', 'keywords', 'triggers'].some(f => f in x)
+                && ['depth', 'priority', 'name', 'comment', 'title', 'enabled', 'active', 'disabled', 'order', 'position'].some(f => f in x)));
     }
 
-    function tryCaptureLorebook(obj) {
+    function tryCaptureLorebookBase(obj) {
         if (!obj || typeof obj !== 'object') return;
 
         // 엔트리 배열 자체가 최상위로 온 경우: 이름 정보가 같이 없으므로
@@ -418,20 +441,29 @@
     }
 
     // JS 형식 엔트리 → ST World Info 형태(JSON 로어북과 같은 모양)로 변환
-    const JS_KEY_FIELDS  = ['keywords', 'keys', 'key', 'triggers', 'trigger'];
-    const JS_BODY_FIELDS = ['content', 'scenario', 'personality', 'description', 'text', 'lore', 'info'];
+    const JS_KEY_FIELDS  = ['keywords', 'keys', 'key', 'triggers', 'trigger', 'keyword', 'triggerWords', 'trigger_words', 'triggerwords', 'aliases', 'alias'];
+    const JS_BODY_FIELDS = ['content', 'scenario', 'personality', 'description', 'text', 'lore', 'info', 'prompt', 'details', 'detail', 'body', 'summary', 'entry'];
 
-    function normalizeJsLoreEntries(arr) {
+    // 마지막으로 읽은 JS 로어북의 통계 (건너뛴 엔트리를 조용히 버리지 않고 알려 주기 위함)
+    let lastParseStats = null;
+
+    // stats: { total, skipped, noKey } 를 채워 준다. (skipped = 본문이 없어서 건너뜀, noKey = 키 필드가 없어 상시 적용으로 넣음)
+    function normalizeJsLoreEntries(arr, stats) {
         if (!Array.isArray(arr) || !arr.length) return null;
         if (!arr.every(e => e && typeof e === 'object' && !Array.isArray(e))) return null;
+        const hasKeyField = (e) => JS_KEY_FIELDS.some(f => e[f] != null);
+        // 키 필드가 하나도 없는 배열은 로어북이 아니라고 본다. (설정값 목록 등을 엔트리로 오인하지 않기 위해)
+        if (!arr.some(hasKeyField)) return null;
         const out = [];
         for (const e of arr) {
+            if (stats) stats.total++;
             let keys = null;
             for (const f of JS_KEY_FIELDS) { if (e[f] != null) { keys = e[f]; break; } }
             if (typeof keys === 'string') keys = keys.split(',');
-            if (!Array.isArray(keys)) continue;
+            // 예전에는 키 필드가 없는 엔트리를 아무 말 없이 버렸다. 로어북 배열 안의 엔트리라면 상시 적용(키 없음)으로 살린다.
+            if (!Array.isArray(keys)) { keys = []; if (stats) stats.noKey++; }
             const body = JS_BODY_FIELDS.map(f => e[f]).filter(v => typeof v === 'string' && v.trim()).join('\n\n');
-            if (!body) continue;
+            if (!body) { if (stats) stats.skipped++; continue; }
             keys = keys.map(k => String(k).trim()).filter(Boolean);
 
             const prioRaw = [e.priority, e.order, e.insertion_order].find(v => typeof v === 'number');
@@ -470,20 +502,30 @@
         const first = text.search(/\S/);
         if (first !== -1 && text[first] === '[') starts.push(first);
 
+        // 스크립트 안에 엔트리 배열이 여러 개면(NPC 목록, 장소 목록 …) 예전에는 가장 긴 하나만 쓰고 나머지를 버렸다.
+        // 이제 로어북처럼 읽히는 배열을 모두 소스 순서대로 합친다.
+        const stats = { arrays: 0, total: 0, skipped: 0, noKey: 0 };
         const found = [];
-        for (const s of starts) {
+        const seenStart = new Set();
+        for (const st of starts) {
+            if (seenStart.has(st)) continue;
+            seenStart.add(st);
             try {
-                const { value } = parseJsLiteral(text, s);
-                const entries = normalizeJsLoreEntries(value);
-                if (entries) found.push(entries);
+                const { value } = parseJsLiteral(text, st);
+                const entries = normalizeJsLoreEntries(value, stats);
+                if (entries) { found.push({ at: st, entries }); stats.arrays++; }
             } catch (e) {
                 lastParseError = e.message;
             }
         }
         if (!found.length) return null;
-        found.sort((a, b) => b.length - a.length);
-        console.log(`[JAI-Bridge] JS 형식 로어북 감지: ${found[0].length}개 엔트리`);
-        return found[0];
+        found.sort((a, b) => a.at - b.at);
+        const merged = [];
+        for (const f of found) for (const e of f.entries) merged.push(e);
+        merged.forEach((e, i) => { e.uid = i; });
+        lastParseStats = { arrays: stats.arrays, total: stats.total, kept: merged.length, skipped: stats.skipped, noKey: stats.noKey };
+        console.log(`[JAI-Bridge] JS 형식 로어북 감지: ${merged.length}개 엔트리 (배열 ${stats.arrays}개 합침, 본문 없어 건너뜀 ${stats.skipped}, 키 없음 ${stats.noKey})`);
+        return merged;
     }
 
 
@@ -544,21 +586,25 @@
     window.fetch = async function (...args) {
         const res = await _origFetch.apply(this, args);
         try {
+            const __r = args[0];
+            const __u = typeof __r === 'string' ? __r : ((__r && __r.url) || '');
+            const __m = (args[1] && args[1].method) || (__r && __r.method) || 'GET';
             const clone = res.clone();
-            clone.json().then(tryCaptureLorebook).catch(() => {});
+            clone.json().then((j) => { noteNetwork(__m, __u, j); tryCaptureLorebook(j); }).catch(() => {});
         } catch (e) { /* 무시 */ }
         return res;
     };
 
     const _origXhrOpen = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (...args) {
+        const __xm = args[0], __xu = args[1];
         this.addEventListener('load', function () {
-            try { tryCaptureLorebook(JSON.parse(this.responseText)); } catch (e) { /* 무시 */ }
+            try { const j = JSON.parse(this.responseText); noteNetwork(__xm, __xu, j); tryCaptureLorebook(j); } catch (e) { /* 무시 */ }
         });
         return _origXhrOpen.apply(this, args);
     };
 
-    function isScriptPage() { return /\/scripts\//.test(location.pathname); }
+    function isScriptPage() { return /\/(?:my[_-]?)?scripts?(?:\/|$)/i.test(location.pathname); }
 
     // ── 백업: 화면에 렌더링된 코드 블록에서 직접 추출 ──────────────
     // 대괄호 짝을 맞춰 JSON 배열 하나를 잘라내 파싱한다.
@@ -635,7 +681,8 @@
         return null;
     }
 
-    function extractEntriesFromEditor() {
+    function extractEntriesFromEditor(opts) {
+        const visibleFallback = !opts || opts.visibleFallback !== false;
         // Monaco
         try {
             const monaco = PAGE.monaco;
@@ -676,7 +723,8 @@
         } catch (e) { console.log('[JAI-Bridge][진단] CodeMirror 5 API 추출 실패:', e.message); }
 
         // 지금 화면에 렌더링된 .cm-line (줄번호 제외)
-        try {
+        // ⚠️ 가상 스크롤 에디터에서는 화면에 보이는 줄만 읽혀서 일부 엔트리만 파싱될 수 있다. (visibleFallback:false 로 끌 수 있음)
+        if (visibleFallback) try {
             const text = collectCmContentText();
             if (text && LORE_HINT_RE.test(text)) {
                 console.log(`[JAI-Bridge][진단] .cm-line 기반 텍스트 추출 (길이 ${text.length})`);
@@ -913,6 +961,11 @@
             capturedEntries = await extractEntriesFromEditorWithScroll();
             if (capturedEntries) console.log('[JAI-Bridge] 스크롤 캡처로 로어북 엔트리 추출 성공:', capturedEntries.length, '개');
         }
+        if (!capturedEntries && clickCodeViewToggle()) {
+            toast('🔍 코드 보기로 전환해서 읽는 중...');
+            await sleep(1200);
+            capturedEntries = extractEntriesFromEditor() || await extractEntriesFromEditorWithScroll();
+        }
         if (!capturedEntries) {
             return toast('❌ 로어북 데이터를 찾지 못했습니다.'
                 + (lastTextInfo ? `\n읽은 내용: ${lastTextInfo}` : '')
@@ -923,16 +976,10 @@
         // DOM/스크롤 백업 추출로 엔트리를 얻은 경우엔 이름 정보가 없으므로,
         // document.title(자주 부정확함, JanitorAI SPA가 갱신 안 함)에 기대는 대신
         // 사용자가 직접 확인/수정하도록 프롬프트를 띄운다.
-        const guessedName = (capturedBookName && capturedBookName.trim())
-            || (() => {
-                const t = document.title.replace(/\s*[-·].*$/, '').trim();
-                // "janitor" / "janitorai" 같은 사이트 자체 타이틀은 로어북 이름이 아니므로 무시
-                return /^janitor\s*ai?$/i.test(t) ? '' : t;
-            })();
+        const guessedName = bookTitle(guessBookNameFromPage() || (capturedBookName && capturedBookName.trim()) || '');
 
-        const bookName = (window.prompt('저장할 로어북 이름을 확인/수정해 주세요:', guessedName || '') || '').trim()
-            || guessedName
-            || 'JanitorLorebook';
+        const bookName = await askBookName(guessedName);
+        if (bookName === null) return toast('취소했어요.');
 
         toast('🔑 CSRF 토큰 확인 중...');
         const endpoint = getStEndpoint();
@@ -975,26 +1022,446 @@
         document.body.appendChild(btn);
     }
 
-    function initWhenReady() {
-        if (getUuid()) injectButton();
-        if (isScriptPage()) injectLorebookButton();
-        if (!getUuid() && !isScriptPage()) setTimeout(initWhenReady, 1000);
-    }
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initWhenReady);
-    else initWhenReady();
 
-    // SPA라 페이지 이동 시 새로고침이 안 되므로, 경로 변경을 감지해 버튼을 다시 붙인다.
+    // ═══════════════════════════════════════════════════════════════
+    // v2: "Clone script" 버튼 연동 + 캐릭터·로어북 연결 전송
+    // ═══════════════════════════════════════════════════════════════
+    // 제작자가 로어북을 "클론만 허용"으로 열어두면 로어북 페이지로 직접 못 들어간다.
+    // 그래서 캐릭터 페이지의 "Clone script" 버튼 옆에 "📚 ST로 보내기" 버튼을 달아서,
+    //   (1) 대신 Clone script 를 눌러 주고  (2) 복제된 로어북 내용을 읽어서  (3) ST로 보내고
+    //   (4) 원래 캐릭터 페이지로 돌아온다.  → 클릭 한 번.
+    // "🧩 캐릭터+로어북 연결 전송"은 캐릭터와 고른 로어북들을 한 번에 보내고,
+    // 로어북을 하나로 합쳐 ST 캐릭터의 "주 로어북"으로 연결해 둔다.
+    let flowBusy      = false;   // 클론 작업 중에는 페이지 이동을 감지해도 캡처 내용을 지우지 않는다
+    let lastClone     = null;    // 방금 클론 요청의 응답 { id, url, name }
+    let watchingClone = false;
+    const netLog      = [];      // 실패했을 때 알려줄 최근 요청 기록
+
+    function noteNetwork(method, url, j) {
+        try {
+            const m = String(method || 'GET').toUpperCase();
+            const u = String(url || '');
+            netLog.push(`${m} ${u.replace(/^https?:\/\/[^/]+/, '').slice(0, 90)}`);
+            if (netLog.length > 40) netLog.shift();
+            if (m !== 'POST' && m !== 'PUT') return;
+            const cloneLike = /clone|duplicate|fork|copy/i.test(u);
+            if (!cloneLike && !watchingClone) return;
+            const o = (j && typeof j === 'object') ? (j.script || j.data || j) : null;
+            const id = o && (o.id || o.script_id || o.uuid);
+            if (!id) return;
+            if (lastClone && !cloneLike) return;
+            lastClone = { id: String(id), url: u, name: o.name || o.title || '' };
+            console.log('[JAI-Bridge][클론] 응답 감지:', lastClone);
+        } catch (e) { /* 무시 */ }
+    }
+
+    // 페이지 쪽(unsafeWindow 밖)에서 가로챈 응답이 postMessage 로 넘어온다.
+    // (@grant 가 있으면 이 스크립트의 window.fetch 훅은 페이지 요청을 못 본다)
+    window.addEventListener('message', (ev) => {
+        const d = ev.data;
+        if (ev.origin !== location.origin || !d || !d.__jaiEiResp) return;
+        let j;
+        try { j = JSON.parse(d.__jaiEiResp.text); } catch (e) { return; }
+        noteNetwork(d.__jaiEiResp.method, d.__jaiEiResp.url, j);
+        tryCaptureLorebook(j);
+    });
+
+    // 응답 어딘가(깊은 곳, 또는 문자열로 감싼 JSON)에 로어북 엔트리 배열이 있으면 찾아낸다.
+    function deepCapture(o, depth, nameHint) {
+        if (!o || typeof o !== 'object' || depth > 4) return false;
+        if (Array.isArray(o)) {
+            if (looksLikeLorebookEntries(o)) {
+                capturedEntries = o;
+                if (nameHint) capturedBookName = nameHint;
+                console.log('[JAI-Bridge] 로어북 엔트리 감지(깊은 탐색):', o.length, '개');
+                return true;
+            }
+            for (const x of o.slice(0, 50)) if (deepCapture(x, depth + 1, nameHint)) return true;
+            return false;
+        }
+        const nm = (typeof (o.name ?? o.title) === 'string' && String(o.name ?? o.title).trim()) || nameHint;
+        for (const k of Object.keys(o)) {
+            const v = o[k];
+            if (typeof v === 'string') {
+                if (v.length > 30 && (v[0] === '[' || v[0] === '{')) {
+                    const p = safeJsonParse(v);
+                    if (p && deepCapture(p, depth + 1, nm)) return true;
+                }
+            } else if (v && typeof v === 'object' && deepCapture(v, depth + 1, nm)) return true;
+        }
+        return false;
+    }
+    function tryCaptureLorebook(obj) {
+        const before = capturedEntries;
+        tryCaptureLorebookBase(obj);
+        if (capturedEntries === before) deepCapture(obj, 0, null);
+    }
+
+
+    // 로어북 이름 입력 창 (브라우저 기본 prompt 는 막히는 환경이 있어 직접 그린다).
+    // 기본값으로 원래 로어북 이름(예: Ares NPCs)이 미리 들어가 있다. 취소하면 null.
+    function askBookName(defaultName) {
+        return new Promise((resolve) => {
+            const wrap = document.createElement('div');
+            wrap.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;';
+            const box = document.createElement('div');
+            box.style.cssText = 'background:#1f1f23;color:#fff;border-radius:12px;padding:18px 20px;max-width:420px;width:90%;font:14px/1.5 sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.5);';
+            const h = document.createElement('div');
+            h.style.cssText = 'font-weight:bold;font-size:16px;margin-bottom:8px;';
+            h.textContent = '📚 저장할 로어북 이름';
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.value = defaultName || '';
+            input.style.cssText = 'width:100%;box-sizing:border-box;padding:9px 10px;border-radius:8px;border:1px solid #555;background:#2b2b31;color:#fff;font-size:14px;';
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:14px;';
+            const done = (val) => { wrap.remove(); resolve(val); };
+            const mk = (label, bg, fn) => {
+                const b = document.createElement('button');
+                b.type = 'button'; b.textContent = label;
+                b.style.cssText = `padding:8px 14px;border:none;border-radius:8px;background:${bg};color:#fff;font-weight:bold;cursor:pointer;`;
+                b.onclick = fn;
+                return b;
+            };
+            row.append(mk('취소', '#555', () => done(null)),
+                       mk('저장', '#8B5CF6', () => done((input.value || '').trim() || defaultName || 'JanitorLorebook')));
+            input.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') done((input.value || '').trim() || defaultName || 'JanitorLorebook');
+                if (e.key === 'Escape') done(null);
+            });
+            box.append(h, input, row);
+            wrap.append(box);
+            document.body.appendChild(wrap);
+            input.focus();
+            input.select();
+        });
+    }
+
+    function bookTitle(t) { return String(t || '').replace(/\s*\(clone\)\s*$/i, '').trim(); }
+
+    // 로어북 페이지/에디터 화면에서 제목을 읽는다. ("Ares NPCs (clone)" → "Ares NPCs")
+    function guessBookNameFromPage() {
+        const bad = /^(?:janitor(?:\s*ai)?|jani|my scripts|scripts?|lorebook|about this script)$/i;
+        const cands = [];
+        document.querySelectorAll('h1, h2').forEach(el => cands.push((el.innerText || '').split('\n')[0]));
+        cands.push(document.title.replace(/\s*[-·|].*$/, ''));
+        for (const c of cands) {
+            const t = bookTitle(c);
+            if (t && t.length < 120 && !bad.test(t)) return t;
+        }
+        return '';
+    }
+
+    // 복제된 스크립트를 API로 직접 조회 (클론 응답에 엔트리가 없을 때)
+    async function probeScriptApi(clone) {
+        const token = getToken();
+        const headers = { 'Accept': 'application/json' };
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+        let base = '';
+        try {
+            const m = new URL(clone.url, location.href).pathname.match(/^(.*?\/scripts?)(?:\/|$)/i);
+            if (m) base = m[1];
+        } catch (e) { /* 무시 */ }
+        const paths = [...new Set([
+            base && `${base}/${clone.id}`, base && `${base}/${clone.id}/entries`,
+            `/hampter/scripts/${clone.id}`, `/hampter/scripts/${clone.id}/entries`,
+        ].filter(Boolean))];
+        for (const p of paths) {
+            try {
+                const r = await fetch(p, { headers });
+                console.log(`[JAI-Bridge][클론] 조회 ${p} → HTTP ${r.status}`);
+                if (!r.ok) continue;
+                tryCaptureLorebook(await r.json());
+                if (capturedEntries) return true;
+            } catch (e) { /* 다음 후보 */ }
+        }
+        return false;
+    }
+
+    // 에디터의 "<>" (코드 보기) 버튼을 눌러 준다. 카드 보기에서는 전체 텍스트를 못 읽기 때문.
+    function clickCodeViewToggle() {
+        try {
+            const btns = Array.from(document.querySelectorAll('button'));
+            const labeled = btns.find(b => /code|source|json|raw/i.test(`${b.getAttribute('aria-label') || ''} ${b.title || ''}`));
+            if (labeled) { labeled.click(); return true; }
+            const fb = btns.find(b => /filter by tag/i.test(b.textContent || ''));
+            if (!fb) return false;
+            const bar = (fb.parentElement && fb.parentElement.parentElement) || document;
+            const icons = Array.from(bar.querySelectorAll('button'))
+                .filter(b => !(b.textContent || '').trim() && (fb.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_PRECEDING));
+            if (!icons.length) return false;
+            icons[icons.length - 1].click();
+            return true;
+        } catch (e) { return false; }
+    }
+
+    // Clone script 를 눌러 주고 복제본의 엔트리를 읽어 온다.
+    async function cloneAndCapture(btn, title) {
+        capturedEntries = null; capturedBookName = null; lastClone = null; lastParseStats = null;
+        watchingClone = true;
+        const startPath = location.pathname;
+        const t0 = Date.now();
+        let probed = false, editorTried = false, partial = false;
+        try {
+            btn.click();
+            while (Date.now() - t0 < 25000) {
+                await sleep(500);
+                if (capturedEntries) { await sleep(700); break; }
+                const el = Date.now() - t0;
+                if (lastClone && !probed && el > 2500) {
+                    probed = true;
+                    if (await probeScriptApi(lastClone)) break;
+                }
+                if (location.pathname !== startPath && el > 3500 && !editorTried) {
+                    editorTried = true;
+                    toast(`🔍 "${title}" 복제본에서 내용을 읽는 중...`, false, 30000);
+                    await sleep(1200);
+                    // 전체 문서를 확실히 읽는 방법부터: 에디터 내부 API → (코드 보기로 전환) → 스크롤 캡처.
+                    // 화면에 보이는 줄만 읽는 방법(일부만 읽힐 수 있음)은 마지막 수단으로 미룬다.
+                    let e = capturedEntries || extractEntriesFromEditor({ visibleFallback: false });
+                    if (!e && clickCodeViewToggle()) {
+                        await sleep(1200);
+                        e = extractEntriesFromEditor({ visibleFallback: false }) || await extractEntriesFromEditorWithScroll();
+                    }
+                    if (!e) e = await extractEntriesFromEditorWithScroll();
+                    if (!e) { e = extractEntriesFromEditor() || extractEntriesFromDom(); if (e) partial = true; }
+                    if (e) { capturedEntries = e; break; }
+                }
+            }
+        } finally { watchingClone = false; }
+        const entries = capturedEntries;
+        const stats = lastParseStats ? { ...lastParseStats } : null;
+        capturedEntries = null; capturedBookName = null;
+        return { entries, startPath, partial, stats };
+    }
+
+    async function goBackTo(p) {
+        for (let k = 0; k < 3 && location.pathname !== p; k++) {
+            history.back();
+            for (let i = 0; i < 15 && location.pathname !== p; i++) await sleep(300);
+        }
+        await sleep(800);
+    }
+
+    function failMsg() {
+        return '❌ 복제본에서 로어북 내용을 읽지 못했어요.\n최근 요청: ' + (netLog.slice(-4).join(' | ') || '(없음)')
+            + '\nF12 콘솔의 [JAI-Bridge] 로그를 확인해 주세요.';
+    }
+
+    const CLONE_BTN_RE = /^(?:clone(?:\s+script)?|스크립트\s*복제|복제|클론)$/i;
+    function findCloneButtons() {
+        return Array.from(document.querySelectorAll('button, a, [role="button"]'))
+            .filter(b => !b.hasAttribute('data-jai-own') && CLONE_BTN_RE.test((b.textContent || '').trim()));
+    }
+
+    // Clone 버튼 바로 위 카드에서 스크립트 이름(첫 줄)을 읽는다.
+    function cardTitleFor(btn) {
+        let el = btn;
+        for (let i = 0; i < 5 && el; i++, el = el.parentElement) {
+            const prev = el.previousElementSibling;
+            if (!prev) continue;
+            const txt = (prev.innerText || '').trim();
+            if (!txt || txt.length > 800) continue;
+            const lines = txt.split('\n').map(x => x.trim()).filter(Boolean)
+                .filter(x => !/^(lorebook|script|clone script)$/i.test(x));
+            if (lines.length && (/lorebook/i.test(txt) || i === 0)) return lines[0];
+        }
+        return '';
+    }
+
+    async function waitForCloneButton(title) {
+        for (let i = 0; i < 30; i++) {
+            const b = findCloneButtons().find(x => bookTitle(cardTitleFor(x)) === title);
+            if (b) return b;
+            await sleep(400);
+        }
+        return null;
+    }
+
+    function stPost(pathname, body) {
+        return (async () => {
+            const endpoint = getStEndpoint();
+            const csrf = await getCsrfToken(endpoint);
+            return await new Promise((resolve, reject) => {
+                GM_xmlhttpRequest({
+                    method: 'POST',
+                    url: `${endpoint}${pathname}`,
+                    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
+                    data: JSON.stringify(body),
+                    onload: (resp) => {
+                        let json;
+                        try { json = JSON.parse(resp.responseText); }
+                        catch (e) { return reject(new Error('ST 응답을 해석하지 못했습니다.')); }
+                        if (json.success) resolve(json);
+                        else reject(new Error(`ST 저장 실패: ${json.error}`));
+                    },
+                    onerror: () => reject(new Error('ST 서버 연결 실패 (주소/포트를 확인하세요)'))
+                });
+            });
+        })();
+    }
+
+    // Clone script 옆 버튼: 클론 → 읽기 → 로어북만 ST로
+    async function sendOneLorebook(btn) {
+        if (flowBusy) return toast('⏳ 이미 작업 중이에요. 잠시만요.', true);
+        flowBusy = true;
+        try {
+            const name = bookTitle(cardTitleFor(btn));
+            toast(`📋 "${name || '로어북'}" 복제하는 중...`, false, 30000);
+            const r = await cloneAndCapture(btn, name);
+            await goBackTo(r.startPath);
+            if (!r.entries) return toast(failMsg(), true);
+            const bookName = await askBookName(name);
+            if (bookName === null) return toast('취소했어요. (복제본은 재니터 My scripts에 남아 있어요)', false, 6000);
+            const json = await stPost('/api/plugins/janitor/save-worldbook', { bookName, entries: r.entries });
+            const sk = (r.stats && r.stats.skipped) || 0;
+            toast(`✅ 로어북 "${json.fileName}" ST에 저장 완료! (엔트리 ${json.count}개)`
+                + (sk ? `\n⚠️ 본문이 없어 건너뛴 엔트리 ${sk}개` : '')
+                + (r.partial ? '\n⚠️ 화면에 보이는 부분만 읽혔을 수 있어요' : ''), false, 6000);
+        } catch (e) {
+            toast(`❌ ${e.message}`, true);
+        } finally { flowBusy = false; }
+    }
+
+    // 같이 보낼 로어북 고르는 창. 취소하면 null.
+    function pickScripts(titles) {
+        return new Promise((resolve) => {
+            const wrap = document.createElement('div');
+            wrap.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;';
+            const box = document.createElement('div');
+            box.style.cssText = 'background:#1f1f23;color:#fff;border-radius:12px;padding:18px 20px;max-width:420px;width:90%;font:14px/1.5 sans-serif;box-shadow:0 8px 30px rgba(0,0,0,.5);';
+            const h = document.createElement('div');
+            h.style.cssText = 'font-weight:bold;font-size:16px;margin-bottom:6px;';
+            h.textContent = '🧩 같이 보낼 로어북을 고르세요';
+            const p = document.createElement('div');
+            p.style.cssText = 'opacity:.75;font-size:12px;margin-bottom:10px;';
+            p.textContent = '고른 로어북은 하나로 합쳐서 ST 캐릭터에 연결돼요. (재니터 계정에 복제본이 하나씩 생겨요)';
+            box.append(h, p);
+            const checks = titles.map((t) => {
+                const l = document.createElement('label');
+                l.style.cssText = 'display:flex;gap:8px;align-items:center;margin:6px 0;cursor:pointer;';
+                const c = document.createElement('input');
+                c.type = 'checkbox'; c.checked = true;
+                const s = document.createElement('span');
+                s.textContent = t;
+                l.append(c, s);
+                box.append(l);
+                return { c, t };
+            });
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;margin-top:14px;';
+            const mkBtn = (label, bg, fn) => {
+                const b = document.createElement('button');
+                b.type = 'button'; b.textContent = label;
+                b.style.cssText = `padding:8px 14px;border:none;border-radius:8px;background:${bg};color:#fff;font-weight:bold;cursor:pointer;`;
+                b.onclick = () => { wrap.remove(); fn(); };
+                return b;
+            };
+            row.append(
+                mkBtn('취소', '#555', () => resolve(null)),
+                mkBtn('보내기', '#5865F2', () => resolve(checks.filter(x => x.c.checked).map(x => x.t)))
+            );
+            box.append(row);
+            wrap.append(box);
+            document.body.appendChild(wrap);
+        });
+    }
+
+    // 캐릭터 + 로어북(들)을 한 번에 보내고, 로어북은 합쳐서 캐릭터에 연결
+    async function sendCharacterWithLorebooks() {
+        if (flowBusy) return toast('⏳ 이미 작업 중이에요. 잠시만요.', true);
+        const uuid = getUuid();
+        if (!uuid || isScriptPage()) return toast('❌ 캐릭터 페이지에서만 사용할 수 있습니다.', true);
+        flowBusy = true;
+        const charPath = location.pathname, charHref = location.href;
+        try {
+            toast('🔄 캐릭터 데이터 가져오는 중...');
+            const apiData = await fetchCharacterData(uuid);
+
+            const titles = [...new Set(findCloneButtons().map(b => bookTitle(cardTitleFor(b))).filter(Boolean))];
+            let chosen = [];
+            if (titles.length) {
+                chosen = await pickScripts(titles);
+                if (chosen === null) return toast('취소했어요.');
+            } else {
+                toast('ℹ️ 이 캐릭터 페이지에서 Clone script 버튼을 못 찾아서 캐릭터만 보낼게요.', false, 5000);
+                await sleep(1500);
+            }
+
+            const entries = [], done = [], failed = [], sources = [];
+            for (let i = 0; i < chosen.length; i++) {
+                const title = chosen[i];
+                toast(`📋 로어북 ${i + 1}/${chosen.length} "${title}" 복제하는 중...`, false, 40000);
+                const btn = await waitForCloneButton(title);
+                if (!btn) { failed.push(`${title}(버튼 못 찾음)`); continue; }
+                const r = await cloneAndCapture(btn, title);
+                await goBackTo(charPath);
+                if (!r.entries) { failed.push(title); continue; }
+                entries.push(...r.entries);
+                const skipped = (r.stats && r.stats.skipped) || 0;
+                sources.push({ title, count: r.entries.length, skipped, partial: !!r.partial });
+                done.push(`${title} ${r.entries.length}개${skipped ? ` (본문 없는 ${skipped}개 건너뜀)` : ''}${r.partial ? ' ⚠일부만 읽혔을 수 있음' : ''}`);
+            }
+
+            toast('📤 SillyTavern으로 전송 중...', false, 30000);
+            const body = { url: charHref, nativeApiData: apiData };
+            if (entries.length) body.lorebook = { entries, sources };
+            if (chosen.length) body.lorebookReport = { total: chosen.length, ok: sources.length, failed };
+            const json = await stPost('/api/plugins/janitor/fetch-and-save', body);
+            toast(`✅ "${json.charName}" ST에 저장 완료!`
+                + (json.worldName ? `\n🔗 로어북 "${json.worldName}" (${json.worldCount}개) 연결됨\n   (${done.join(', ')})` : '')
+                + (failed.length ? `\n⚠️ 읽지 못한 로어북 ${failed.length}/${chosen.length}권: ${failed.join(', ')}\n${failMsg().split('\n')[1] || ''}` : ''),
+                !!failed.length && !entries.length, 10000);
+        } catch (e) {
+            toast(`❌ ${e.message}`, true);
+        } finally { flowBusy = false; }
+    }
+
+    function scanCloneButtons() {
+        if (isScriptPage() || flowBusy) return;
+        for (const b of findCloneButtons()) {
+            if (b.nextElementSibling && b.nextElementSibling.hasAttribute('data-jai-own')) continue;
+            const mine = document.createElement('button');
+            mine.setAttribute('data-jai-own', '1');
+            mine.type = 'button';
+            mine.textContent = '📚 ST로 보내기';
+            mine.style.cssText = 'margin:6px 0 0 8px;padding:8px 14px;border:none;border-radius:8px;background:#8B5CF6;color:#fff;font-weight:bold;cursor:pointer;';
+            mine.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); sendOneLorebook(b); };
+            b.insertAdjacentElement('afterend', mine);
+        }
+    }
+
+    function injectLinkButton() {
+        if (document.getElementById('jai-bridge-btn-link')) return;
+        const btn = document.createElement('button');
+        btn.id = 'jai-bridge-btn-link';
+        btn.textContent = '🧩 캐릭터+로어북 연결 전송';
+        btn.style.cssText = 'position:fixed;bottom:70px;left:20px;z-index:2147483647;padding:10px 16px;' +
+                             'border:none;border-radius:8px;background:#0EA5A4;color:#fff;font-weight:bold;' +
+                             'cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.35);';
+        btn.onclick = sendCharacterWithLorebooks;
+        document.body.appendChild(btn);
+    }
+
+    function ensureButtons() {
+        if (!document.body) return;
+        const script = isScriptPage();
+        if (getUuid() && !script) { injectButton(); injectLinkButton(); }
+        else { document.getElementById('jai-bridge-btn')?.remove(); document.getElementById('jai-bridge-btn-link')?.remove(); }
+        if (script) injectLorebookButton();
+        else document.getElementById('jai-bridge-lore-btn')?.remove();
+        scanCloneButtons();
+    }
+
+    // SPA라 페이지 이동 시 새로고침이 안 되므로, 주기적으로 상태를 보고 버튼을 맞춘다.
     let lastPath = location.pathname;
     setInterval(() => {
         if (location.pathname !== lastPath) {
             lastPath = location.pathname;
-            document.getElementById('jai-bridge-btn')?.remove();
-            document.getElementById('jai-bridge-lore-btn')?.remove();
-            capturedEntries  = null;
-            capturedBookName = null;
-            initWhenReady();
+            if (!flowBusy) { capturedEntries = null; capturedBookName = null; }
         }
-    }, 1000);
+        ensureButtons();
+    }, 1500);
 
     GM_registerMenuCommand('⚙️ ST 서버 주소 설정', () => {
         const cur = getStEndpoint();
